@@ -1,0 +1,17 @@
+context = """
+gh-ets-iron is a GitHub CLI extension for people who run agents and tools behind iron-proxy. It
+serves a gRPC transform that swaps a placeholder for the real, expiring token held by the GitHub
+CLI, so no GitHub token enters the sandbox. It runs as a systemd user unit on Linux or a launchd
+agent on macOS, and ships as one binary per platform (Linux and macOS, amd64 and arm64); Windows is
+not supported. Its readers are developers who operate it: say what changed for them, in their
+terms, and call out anything that changes which requests get a token, which are rejected, the
+command-line flags, the socket or the installed service.
+"""
+
+system_extra = """
+Write in a direct, practical tone. Avoid marketing language.
+"""
+
+[defaults]
+model = "claude-opus-5-5"
+repo = "disintegrator/gh-ets-iron"

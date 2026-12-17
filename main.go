@@ -16,6 +16,9 @@ import (
 	"syscall"
 )
 
+// version is set by the release build (scripts/build.sh).
+var version = "dev"
+
 const usage = `Inject GitHub CLI's expiring token into requests passing through iron-proxy.
 
 Sandboxed tools authenticate to GitHub with a placeholder. iron-proxy sends
@@ -29,6 +32,7 @@ COMMANDS
   serve      Run the transform service in the foreground
   status     Check that a running service is injecting tokens
   service    Manage the launchd agent / systemd user unit (install, uninstall, print)
+  version    Print the version
 
 Run 'gh ets-iron <command> --help' for the flags of a command.
 `
@@ -55,6 +59,9 @@ func run(ctx context.Context, args []string) error {
 		return runStatus(ctx, args[1:])
 	case "service":
 		return runService(args[1:])
+	case "version", "--version":
+		fmt.Println("gh-ets-iron", version)
+		return nil
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return nil

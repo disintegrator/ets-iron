@@ -135,10 +135,20 @@ target: "host.docker.internal:7443"
 tls: { enabled: true, ca_cert: /certs/ca.crt, cert: /certs/iron.crt, key: /certs/iron.key }
 ```
 
+## Verifying a release
+
+Release binaries carry a GitHub build provenance attestation. To check the
+installed extension was built by this repository's release workflow:
+
+```sh
+gh attestation verify ~/.local/share/gh/extensions/gh-ets-iron/gh-ets-iron \
+  --repo disintegrator/gh-ets-iron
+```
+
 ## Development
 
 ```sh
-mise install        # Go and buf at the pinned versions
+mise install        # Go, buf, zizmor and communique at the pinned versions
 go test -race ./...
 go build -o gh-ets-iron . && gh extension install .
 go generate ./...   # regenerate gen/ from proto/
@@ -146,6 +156,8 @@ go generate ./...   # regenerate gen/ from proto/
 
 `proto/transform/v1/transform.proto` is an unmodified copy from iron-proxy at
 commit `5ac773f`. Re-copy it when iron-proxy changes the transform contract.
+
+CI and the release process are described in [docs/releasing.md](docs/releasing.md).
 
 ## License
 
