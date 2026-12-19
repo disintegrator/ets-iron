@@ -77,6 +77,14 @@ Run the **Release** workflow from the Actions tab on `main`, choosing patch, min
 If writing the notes or publishing fails, the tag is deleted again, so running it once more gives
 the same version.
 
+The repository has
+[immutable releases](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases)
+turned on. `gh release create` uploads the assets to a draft and publishes it once they are all
+there, so the release is complete when it locks. After that its assets and tag cannot change; only
+the title and notes can be edited. A bad release is fixed by releasing a new version: deleting an
+immutable release does not free its tag name. Publishing also creates a release attestation (see
+below).
+
 Only the last job can write to the repository. The binaries are built in a job with read access,
 and attested in one that can sign but not write contents.
 
@@ -94,6 +102,14 @@ gh attestation verify "$(mise which ets-iron)" --repo disintegrator/ets-iron
 ```
 
 Attestations need a public repository (or GitHub Enterprise Cloud for a private one).
+
+Each published release also has a release attestation, which GitHub creates for immutable releases.
+It records the tag, the commit and every asset's digest:
+
+```sh
+gh release verify v0.1.0 --repo disintegrator/ets-iron
+gh release verify-asset v0.1.0 ets-iron-linux-amd64 --repo disintegrator/ets-iron
+```
 
 ### Release notes and the `release` environment
 
