@@ -1,0 +1,21 @@
+context = """
+ets-iron is a daemon for people who run agents and tools behind iron-proxy. It serves a gRPC
+transform that swaps placeholder credentials for the real, short-lived tokens that CLIs on the host
+print (gh auth token, gcloud auth print-access-token, ...), re-reading them in the background so a
+fresh login is picked up without a restart, and it answers OAuth token endpoints (Google's) with the
+placeholder so SDKs in the sandbox never need a real refresh token. Providers are declared in a TOML
+config file. It runs as a systemd user unit on Linux or a launchd agent on macOS, and ships as one
+binary per platform (Linux and macOS, amd64 and arm64), installable with mise
+("github:disintegrator/ets-iron"); Windows is not supported. Its readers are developers who operate
+it: say what changed for them, in their terms, and call out anything that changes which requests get
+a token, which are stubbed or rejected, the config file's keys or defaults, the command-line flags,
+the socket or the installed service.
+"""
+
+system_extra = """
+Write in a direct, practical tone. Avoid marketing language.
+"""
+
+[defaults]
+model = "claude-opus-5-5"
+repo = "disintegrator/ets-iron"

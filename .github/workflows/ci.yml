@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  zizmor:
+    name: Audit workflows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.7
+          install_args: zizmor
+      - name: zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --persona=pedantic --format=github .
+
+  lint:
+    name: Lint
+    needs: zizmor
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.7
+          install_args: go buf
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt would change these files"
+            echo "$unformatted"
+            exit 1
+          fi
+      - run: go vet ./...
+      # Both rewrite files when they are out of date, which the last step catches.
+      - run: go mod tidy
+      - name: Regenerate the gRPC code
+        run: go generate ./...
+      - name: No changed or new files
+        run: scripts/porcelain.sh
+
+  test:
+    name: Test
+    needs: zizmor
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.7
+          install_args: go
+      - run: go test -race ./...
+      - name: No changed or new files
+        run: scripts/porcelain.sh
+
+  build:
+    name: Build
+    needs: zizmor
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.7
+          install_args: go
+      - run: scripts/build.sh "ci-${GITHUB_SHA::10}"
+      - name: The Linux binary runs
+        run: test "$(dist/ets-iron-linux-amd64 --version)" = "ets-iron ci-${GITHUB_SHA::10}"
+      - name: Every binary has a checksum
+        run: cd dist && sha256sum --check --strict SHA256SUMS
+      - name: No changed or new files
+        run: scripts/porcelain.sh
+
+  ci:
+    name: CI passed
+    if: always()
+    needs: [zizmor, lint, test, build]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do
+            if [ "$r" != success ]; then echo "::error::a job ended with $r"; exit 1; fi
+          done

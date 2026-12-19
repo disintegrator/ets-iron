@@ -1,0 +1,76 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"strings"
+
+	"github.com/disintegrator/ets-iron/internal/app"
+	"github.com/disintegrator/ets-iron/internal/config"
+	"github.com/disintegrator/ets-iron/internal/daemon"
+)
+
+func runServe(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet(app.Name+" serve", flag.ContinueOnError)
+	configPath := fs.String("config", "", "config file (default $XDG_CONFIG_HOME/"+app.Name+"/config.toml)")
+	logLevel := fs.String("log-level", "", "override the config's log_level: debug, info, warn or error")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	level := cfg.LogLevel
+	if *logLevel != "" {
+		if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
+			return fmt.Errorf("--log-level: %w", err)
+		}
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+
+	d, err := daemon.New(cfg, log)
+	if err != nil {
+		return err
+	}
+	lis, opts, err := daemon.Listen(cfg, log)
+	if err != nil {
+		return err
+	}
+	defer lis.Close()
+
+	log.Info("serving the credential transform",
+		"version", version,
+		"listen", lis.Addr().Network()+"://"+lis.Addr().String(),
+		"config", cfg.File)
+	for _, p := range cfg.Providers {
+		hosts := make([]string, len(p.Hosts))
+		for i, h := range p.Hosts {
+			hosts[i] = h.String()
+		}
+		attrs := []any{
+			"provider", p.Name,
+			"command", daemon.Command(cfg, p).Display(),
+			"hosts", strings.Join(hosts, ","),
+			"refresh_interval", p.RefreshInterval.String(),
+		}
+		if len(p.Stubs) > 0 {
+			stubs := make([]string, len(p.Stubs))
+			for i, s := range p.Stubs {
+				stubs[i] = s.Host.String() + s.Path
+			}
+			attrs = append(attrs, "stubs", strings.Join(stubs, ","))
+		}
+		log.Info("provider", attrs...)
+	}
+	err = d.Serve(ctx, lis, opts...)
+	log.Info("stopped")
+	return err
+}

@@ -1,0 +1,5 @@
+[tools]
+go = "1.27.5"
+buf = "1.72.0"
+zizmor = "1.33.1"
+communique = "1.9.0"
