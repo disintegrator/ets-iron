@@ -106,6 +106,6 @@ func logConfig(log *slog.Logger, cfg *config.Config) {
 		log.Info("profile", "profile", p.Name, "providers", strings.Join(names, ","))
 	}
 	for _, c := range cfg.Access.Callers {
-		log.Info("caller", "caller", c.Name, "addresses", c.AddressList(), "profile", c.Profile)
+		log.Info("caller", "caller", c.Name, "match", c.Match(), "profile", c.Profile)
 	}
 }

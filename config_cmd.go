@@ -81,7 +81,7 @@ func describeConfig(out io.Writer, cfg *config.Config) {
 		used := false
 		for _, c := range cfg.Access.Callers {
 			if c.Profile == pr.Name {
-				fmt.Fprintf(out, "  caller %s (%s)\n", c.Name, c.AddressList())
+				fmt.Fprintf(out, "  caller %s (%s)\n", c.Name, c.Match())
 				used = true
 			}
 		}

@@ -117,12 +117,12 @@ profiles: {
 }
 
 callers: {
-	work_vm: {addresses: ["100.64.0.11"], profile: "work"}
-	laptop_vm: {addresses: ["100.64.0.12"], profile: "personal"}
+	work_vms: {tailscale: tags: ["tag:work-vm"], profile: "work"}
+	laptop_vm: {addresses: ["192.168.64.3"], profile: "personal"}
 }
 ```
 
-Both VMs export the same `GH_TOKEN=__secret_github_token`; which account it stands
+The VMs export the same `GH_TOKEN=__secret_github_token`; which account it stands
 for depends on the VM.
 
 Names with only letters, digits and `_` need no quotes in CUE; others do
@@ -161,16 +161,39 @@ A profile can only narrow a provider: `hosts` of the provider still decides wher
 token may go. A profile built from another with `&` can add providers and limit those
 that had no limits, but not loosen a limit; CUE reports the conflict.
 
-A **caller** is one or more IP addresses or networks (`100.64.0.0/24`), with one
-profile. Addresses are what iron-proxy sees, so they identify a machine, not a
-process on it, and are only as good as the network: on a tailnet, a peer cannot use
-another's address. An address belongs to one caller.
+A **caller** is one or more machines, with one profile. It is recognised by exactly
+one of:
+
+- `tailscale: tags: ["tag:sandbox"]`: machines in this host's tailnet with any of
+  those tags. A new VM needs no change to the config, and the same config works on
+  every host.
+- `addresses: ["192.168.64.3", "10.0.5.0/24"]`: machines with any of those addresses,
+  as iron-proxy sees them. An address comes before a tag, so one machine can be made
+  an exception.
+
+To recognise some machines by tag and some by address, write two callers with the same
+profile. A caller is a machine, not a process on it, and an address is only as good as
+the network: on a tailnet, a peer cannot use another's. A tag or an address belongs to
+one caller.
 
 - **With no profiles** in the file, every caller can use every provider.
 - **With profiles**, a caller that is not listed can use nothing, unless
   `default_profile` names a profile for it.
 - Within a profile, a placeholder on a host must mean one provider. Providers that
   share both have to be in different profiles.
+
+For tags, ets-iron runs `tailscale status --json` when it starts and every 30 seconds;
+a request waits for it (20 to 30 ms) only when it comes from a machine not seen yet.
+
+- A machine that loses a tag can keep its access for up to 30 seconds.
+- While Tailscale does not answer, machines already known keep their access for up to 5
+  minutes. Others get a 503 (`rejected:caller-unknown`), and never the
+  `default_profile`.
+- A machine whose tags match callers with different profiles is refused.
+- Tags are used and not host names, because a VM chooses its own host name, while the
+  tailnet's policy says who can give out a tag. Machines shared from other tailnets do
+  not count.
+- `ets-iron status` lists the machines that each caller stands for.
 
 `paths` patterns match segment by segment. `*` stands for anything within a segment;
 as the last segment it matches everything below, and the parent: `/repos/acme/*`
@@ -311,7 +334,7 @@ an error, which the check above makes harmless.
 
 The transform's annotations appear in iron-proxy's audit log under the
 transform's name: `outcome` (`injected`, `passthrough`, `stubbed`,
-`rejected:foreign-credential`, `rejected:not-granted`,
+`rejected:foreign-credential`, `rejected:not-granted`, `rejected:caller-unknown`,
 `rejected:token-unavailable`, `rejected:plaintext`), `provider`, `caller`,
 `profile`, and, for `token-unavailable`, `error` (redacted).
 
@@ -420,6 +443,7 @@ service account key files.
 | host that no provider claims | forwarded untouched, placeholder and all | `passthrough` |
 | any other credential: a real token, the placeholder of a provider for other hosts, the placeholder in a scheme not in `schemes` | rejected with 403 | `rejected:foreign-credential` |
 | placeholder of a provider that the caller's profile does not grant, or not for this request | rejected with 403 | `rejected:not-granted` |
+| the same, when Tailscale does not say which machine is calling | rejected with 503 | `rejected:caller-unknown` |
 | placeholder on a request that did not reach iron-proxy over TLS (plain HTTP) | rejected with 403 | `rejected:plaintext` |
 | placeholder present but no usable token | rejected with 503 | `rejected:token-unavailable` |
 
@@ -562,11 +586,19 @@ Also checked:
 - A 401 from upstream triggers a refresh.
 - No token appears in either program's logs.
 
-Not verified yet: real `gh` and `gcloud` as the provider commands, the other
-Google SDKs (Python, Node, Java), gRPC-based Google clients through iron-proxy,
-iron-proxy's DNS-interception mode (these tests used it as an explicit proxy),
-the launchd agent on macOS, the release workflow and installing a release with
-mise.
+Verified with the CUE config and profiles, on macOS as a launchd agent, with
+iron-proxy 0.65.0 as an explicit proxy and Linux VMs on a tailnet:
+
+- the real `gh` as the provider command; the `gh` CLI, and `git` cloning a private
+  repository and doing a dry run of a push, from a VM;
+- callers recognised by address and by Tailscale tag, and limits on methods and paths;
+- reloading an edit, and keeping the previous config after a broken one.
+
+Not verified yet, other than by tests: real `gcloud` as the provider command, `file`,
+`env` and `json` sources, headers other than `Authorization`, several accounts behind
+one placeholder, the other Google SDKs (Python, Node, Java), gRPC-based Google clients
+through iron-proxy, iron-proxy's DNS-interception mode, and the agent as written by
+`ets-iron service install`.
 
 ## Verifying a release
 

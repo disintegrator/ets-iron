@@ -26,6 +26,7 @@ func (d *Daemon) Apply(cfg *config.Config) error {
 			d.start(src)
 		}
 	}
+	d.watchTailnet(cfg)
 	d.server.SetPolicy(policy)
 	for name, src := range d.sources {
 		if sources[name] != src && src.stop != nil {

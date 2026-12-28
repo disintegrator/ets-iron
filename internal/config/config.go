@@ -216,7 +216,10 @@ type limitFile struct {
 
 type callerFile struct {
 	Addresses []string `json:"addresses"`
-	Profile   string   `json:"profile"`
+	Tailscale *struct {
+		Tags []string `json:"tags"`
+	} `json:"tailscale"`
+	Profile string `json:"profile"`
 }
 
 // Parse validates a config document. path is where it came from, for
@@ -364,7 +367,22 @@ func parseAccess(cfg *Config, doc cue.Value, defaultProfile string, decode func(
 		if cfg.Access.Profile(cf.Profile) == nil {
 			fail("%s: there is no profile %q", where, cf.Profile)
 		}
-		if len(cf.Addresses) == 0 {
+		if cf.Tailscale != nil {
+			if len(cf.Tailscale.Tags) == 0 {
+				fail("%s: tailscale.tags must not be empty", where)
+			}
+			for _, tag := range cf.Tailscale.Tags {
+				if err := access.ValidateTag(tag); err != nil {
+					fail("%s: tailscale.tags: %v", where, err)
+				}
+				for _, other := range cfg.Access.Callers {
+					if slices.Contains(other.Tags, tag) {
+						fail("%s: %s also belongs to caller %q; a tag belongs to one caller", where, tag, other.Name)
+					}
+				}
+			}
+			c.Tags = cf.Tailscale.Tags
+		} else if len(cf.Addresses) == 0 {
 			fail("%s: addresses must not be empty", where)
 		}
 		for _, s := range cf.Addresses {

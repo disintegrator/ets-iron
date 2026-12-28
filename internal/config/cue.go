@@ -43,12 +43,23 @@ func evaluate(data []byte, path string) (cue.Value, error) {
 func shapeError(err error, path string) error {
 	var errs []error
 	seen := map[string]bool{}
-	for _, e := range cueerrors.Errors(err) {
+	all := cueerrors.Errors(err)
+	// The entries that do not have exactly one of a set of fields.
+	choices := map[string]bool{}
+	for _, e := range all {
+		if format, args := e.Msg(); strings.Contains(fmt.Sprintf(format, args...), "does not satisfy matchN") {
+			choices[strings.Join(fieldPath(e), ".")] = true
+		}
+	}
+	for _, e := range all {
 		format, args := e.Msg()
 		msg := fmt.Sprintf(format, args...)
-		field := e.Path()
-		if len(field) > 0 && field[0] == "#Config" {
-			field = field[1:]
+		field := fieldPath(e)
+		if choices[strings.Join(field, ".")] {
+			msg = choiceMessage(field)
+		} else if n := len(field) - 1; n > 0 && choices[strings.Join(field[:n], ".")] && slices.Contains(alternatives, field[n]) &&
+			strings.Contains(msg, "required but not present") {
+			continue // said by the choice already
 		}
 		if len(field) > 0 {
 			msg = strings.Join(field, ".") + ": " + msg
@@ -66,6 +77,25 @@ func shapeError(err error, path string) error {
 	}
 	errs = append(errs, errors.New("(`"+app.Name+" config schema` prints the fields and what they mean)"))
 	return invalid(path, errs)
+}
+
+func fieldPath(e cueerrors.Error) []string {
+	field := e.Path()
+	if len(field) > 0 && field[0] == "#Config" {
+		field = field[1:]
+	}
+	return field
+}
+
+// alternatives are the fields that the schema's matchN choose from.
+var alternatives = []string{"command", "file", "env", "tailscale", "addresses"}
+
+// choiceMessage explains a failed matchN, which CUE reports as a count.
+func choiceMessage(field []string) string {
+	if field[0] == "callers" {
+		return "set exactly one of tailscale and addresses; to match either, write two callers with the same profile"
+	}
+	return "set exactly one of command, file and env"
 }
 
 func invalid(path string, errs []error) error {

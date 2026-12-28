@@ -3,6 +3,7 @@ package config
 import (
 	"io/fs"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -57,6 +58,7 @@ profiles: {
 callers: {
 	work_vm: {addresses: ["100.64.0.11", "fd7a::/64"], profile: "work"}
 	laptop: {addresses: ["100.64.0.12"], profile: "personal"}
+	sandbox_vms: {tailscale: tags: ["tag:sandbox"], profile: "work"}
 }
 default_profile: "work_readonly"
 `
@@ -111,12 +113,17 @@ func TestParseExample(t *testing.T) {
 			t.Errorf("profile %s = %v\nwant %v", name, got, want)
 		}
 	}
+	if c := cfg.Access.Callers[2]; c.Name != "sandbox_vms" || c.Match() != "tag:sandbox" || !cfg.Access.UsesTags() {
+		t.Errorf("caller by tag = %+v", c)
+	}
 	for remote, want := range map[string]string{"100.64.0.11:1": "work", "[fd7a::9]:1": "work", "100.64.0.12:1": "personal", "9.9.9.9:1": "work_readonly"} {
-		if got := cfg.Access.Identify(remote).ProfileName(); got != want {
+		if got := cfg.Access.Identify(remote, noTags).ProfileName(); got != want {
 			t.Errorf("profile of %s = %q, want %q", remote, got, want)
 		}
 	}
 }
+
+func noTags(netip.Addr) ([]string, error) { return nil, nil }
 
 func hostStrings(p Provider) string {
 	s := make([]string, len(p.Hosts))
@@ -224,8 +231,8 @@ func TestParseErrors(t *testing.T) {
 		{"relative tls file", "tls_cert: \"c.pem\"\n" + minimal, "tls_cert"},
 		{"bad name", replaced("p:", `"has space":`), `name "has space"`},
 		{"missing source", replaced(`source: command: ["tok"]`, ""), "providers.p.source: field is required but not present"},
-		{"empty source", replaced(`command: ["tok"]`, "{}"), "set one of command"},
-		{"two sources", with(`source: env: "TOKEN"`), "set one of command"},
+		{"empty source", replaced(`command: ["tok"]`, "{}"), "set exactly one of command, file and env"},
+		{"two sources", with(`source: env: "TOKEN"`), "providers.p.source: set exactly one of command, file and env"},
 		{"empty command", replaced(`["tok"]`, `[""]`), "must name a program"},
 		{"relative file", replaced(`command: ["tok"]`, `file: "token"`), "source.file"},
 		{"env with command settings", replaced(`command: ["tok"]`, `{env: "TOKEN", timeout: "1s"}`), "apply only to command"},
@@ -272,6 +279,12 @@ func TestParseErrors(t *testing.T) {
 		{"caller without addresses", minimal + "profiles: a: p: {}\ncallers: c: {addresses: [], profile: \"a\"}", "addresses must not be empty"},
 		{"bad address", minimal + "profiles: a: p: {}\ncallers: c: {addresses: [\"vm.local\"], profile: \"a\"}", "is not an IP address"},
 		{"address in two callers", minimal + "profiles: a: p: {}\ncallers: {c: {addresses: [\"10.0.0.0/8\"], profile: \"a\"}, d: {addresses: [\"10.0.0.1\"], profile: \"a\"}}", `also covered by caller "c" (10.0.0.0/8)`},
+		{"caller by tag and address", minimal + "profiles: a: p: {}\ncallers: c: {tailscale: tags: [\"tag:x\"], addresses: [\"10.0.0.1\"], profile: \"a\"}", "callers.c: set exactly one of tailscale and addresses; to match either, write two callers"},
+		{"caller by nothing", minimal + "profiles: a: p: {}\ncallers: c: profile: \"a\"", "callers.c: set exactly one of tailscale and addresses"},
+		{"misspelled caller field", minimal + "profiles: a: p: {}\ncallers: c: {adresses: [\"10.0.0.1\"], profile: \"a\"}", "callers.c: set exactly one of tailscale and addresses"},
+		{"no tags", minimal + "profiles: a: p: {}\ncallers: c: {tailscale: tags: [], profile: \"a\"}", "tags must not be empty"},
+		{"bad tag", minimal + "profiles: a: p: {}\ncallers: c: {tailscale: tags: [\"infra\"], profile: \"a\"}", `"infra" is not a Tailscale tag`},
+		{"tag in two callers", minimal + "profiles: a: p: {}\ncallers: {c: {tailscale: tags: [\"tag:x\"], profile: \"a\"}, d: {tailscale: tags: [\"tag:x\"], profile: \"a\"}}", `tag:x also belongs to caller "c"`},
 		{"unknown default profile", minimal + "profiles: a: p: {}\ndefault_profile: \"b\"", `default_profile: there is no profile "b"`},
 		{"callers without profiles", minimal + `callers: c: {addresses: ["10.0.0.1"], profile: "a"}`, "need profiles to refer to"},
 	}

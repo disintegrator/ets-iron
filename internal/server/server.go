@@ -26,6 +26,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -39,6 +40,7 @@ import (
 	"github.com/disintegrator/ets-iron/internal/hostmatch"
 	"github.com/disintegrator/ets-iron/internal/redact"
 	"github.com/disintegrator/ets-iron/internal/rewrite"
+	"github.com/disintegrator/ets-iron/internal/tailnet"
 )
 
 // StatusMetadata is a gRPC metadata key with which `status` asks what config
@@ -48,7 +50,27 @@ const (
 	StatusMetadata      = "ets-iron-status"
 	DigestMetadata      = "ets-iron-config-digest"
 	ReloadErrorMetadata = "ets-iron-reload-error-bin"
+	// TailnetMetadata has a TailnetStatus as JSON when a caller is
+	// recognised by tag.
+	TailnetMetadata = "ets-iron-tailnet-bin"
 )
+
+// TailnetStatus says what the service knows of the tailnet.
+type TailnetStatus struct {
+	// Error is why tailscale could not be asked the last time.
+	Error string `json:"error,omitempty"`
+	// Machines are those that tags give a caller, at most maxMachines.
+	Machines []TailnetMachine `json:"machines"`
+}
+
+// TailnetMachine is a machine and the caller it is, or why it is none.
+type TailnetMachine struct {
+	Name   string `json:"name"`
+	Caller string `json:"caller,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+const maxMachines = 100
 
 // Annotations recorded in iron-proxy's audit log, under the transform's name.
 const (
@@ -82,6 +104,8 @@ const (
 	// ReasonNotGranted: the caller's profile does not let this request use
 	// the provider.
 	ReasonNotGranted = "not-granted"
+	// ReasonCallerUnknown: which machine is calling could not be found out.
+	ReasonCallerUnknown = "caller-unknown"
 	// ReasonPlaintext: the request carries a placeholder but did not reach
 	// iron-proxy over TLS.
 	ReasonPlaintext = "plaintext"
@@ -134,6 +158,10 @@ type StubToken struct {
 type Policy struct {
 	Providers []*Provider
 	Access    *access.Policy
+	// Tags is how callers are recognised by tag; nil when none is.
+	Tags access.TagLookup
+	// Tailnet lists the machines known, with Tags; for StatusMetadata.
+	Tailnet func() ([]tailnet.Machine, error)
 	// Digest identifies the config this is, for StatusMetadata.
 	Digest string
 }
@@ -169,7 +197,37 @@ func (s *Server) sendStatus(ctx context.Context, p *Policy) {
 	if msg := s.reloadErr.Load(); msg != nil && *msg != "" {
 		md.Set(ReloadErrorMetadata, redact.Truncate(*msg, 2048))
 	}
+	if p.Tailnet != nil {
+		data, _ := json.Marshal(p.tailnetStatus())
+		md.Set(TailnetMetadata, string(data))
+	}
 	_ = grpc.SetHeader(ctx, md)
+}
+
+func (p *Policy) tailnetStatus() TailnetStatus {
+	machines, err := p.Tailnet()
+	var s TailnetStatus
+	if err != nil {
+		s.Error = err.Error()
+	}
+	for _, m := range machines {
+		if len(m.Addresses) == 0 || len(s.Machines) == maxMachines {
+			continue
+		}
+		byTag := false
+		subject := p.Access.Identify(m.Addresses[0].String(), func(netip.Addr) ([]string, error) {
+			byTag = true // not listed by address
+			return m.Tags, nil
+		})
+		switch {
+		case subject.Err != nil:
+			s.Machines = append(s.Machines, TailnetMachine{Name: m.Name, Error: subject.Err.Error()})
+		case byTag && subject.Caller != "":
+			s.Machines = append(s.Machines, TailnetMachine{Name: m.Name, Caller: subject.Caller})
+		}
+	}
+	slices.SortFunc(s.Machines, func(a, b TailnetMachine) int { return strings.Compare(a.Name, b.Name) })
+	return s
 }
 
 // decision is one request being decided on.
@@ -187,7 +245,7 @@ func (s *Server) TransformRequest(ctx context.Context, in *transformv1.Transform
 	if len(metadata.ValueFromIncomingContext(ctx, StatusMetadata)) > 0 {
 		s.sendStatus(ctx, c.policy)
 	}
-	c.subject = c.policy.Access.Identify(c.req.GetRemoteAddr())
+	c.subject = c.policy.Access.Identify(c.req.GetRemoteAddr(), c.policy.Tags)
 	if v := metadata.ValueFromIncomingContext(ctx, ProfileMetadata); len(v) == 1 {
 		c.subject = c.policy.Access.As(v[0])
 	}
@@ -393,6 +451,15 @@ func (c *decision) rejectForeign(p *Provider) *transformv1.TransformRequestRespo
 }
 
 func (c *decision) rejectNotGranted(p *Provider) *transformv1.TransformRequestResponse {
+	if err := c.subject.Err; err != nil {
+		c.log.Warn("rejected request: it is not clear which caller it comes from", append(c.attrs(p.Name), "error", err)...)
+		if errors.Is(err, access.ErrSeveralCallers) {
+			return c.reject(http.StatusForbidden, p.Name, ReasonNotGranted,
+				"This machine's Tailscale tags match callers with different profiles, so it can use none. This has to be fixed in the config on the host.", err.Error())
+		}
+		return c.reject(http.StatusServiceUnavailable, p.Name, ReasonCallerUnknown,
+			"The host could not find out which machine this request comes from, because Tailscale did not answer there. Try again shortly.", err.Error())
+	}
 	c.log.Warn("rejected request the caller's profile does not cover", c.attrs(p.Name)...)
 	msg := "This machine has no profile that lets it use provider \"" + p.Name + "\"."
 	if c.subject.Profile != nil {

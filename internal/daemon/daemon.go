@@ -21,18 +21,22 @@ import (
 	"github.com/disintegrator/ets-iron/internal/listen"
 	"github.com/disintegrator/ets-iron/internal/rewrite"
 	"github.com/disintegrator/ets-iron/internal/server"
+	"github.com/disintegrator/ets-iron/internal/tailnet"
 	"github.com/disintegrator/ets-iron/internal/token"
 )
 
 // Daemon is a configured, not yet running, transform service.
 type Daemon struct {
-	server *server.Server
-	log    *slog.Logger
+	server  *server.Server
+	log     *slog.Logger
+	tailnet *tailnet.Tailnet
 
 	mu      sync.Mutex // guards the fields below
 	cfg     *config.Config
 	sources map[string]*source // by provider name
 	ctx     context.Context    // the sources run in it; nil before Serve
+	// stopTailnet is not nil while the tailnet is kept up to date.
+	stopTailnet context.CancelFunc
 }
 
 // source is a provider's token source and what it was made from.
@@ -44,7 +48,7 @@ type source struct {
 
 // New builds the service for cfg. Nothing runs until Serve.
 func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
-	d := &Daemon{cfg: cfg, log: log}
+	d := &Daemon{cfg: cfg, log: log, tailnet: tailnet.New(log)}
 	policy, sources, err := d.build(cfg)
 	if err != nil {
 		return nil, err
@@ -59,6 +63,10 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 func (d *Daemon) build(cfg *config.Config) (*server.Policy, map[string]*source, error) {
 	sources := make(map[string]*source, len(cfg.Providers))
 	policy := &server.Policy{Access: &cfg.Access, Digest: cfg.Digest()}
+	if cfg.Access.UsesTags() {
+		policy.Tags = d.tailnet.Tags
+		policy.Tailnet = d.tailnet.Machines
+	}
 	for _, p := range cfg.Providers {
 		rw, err := rewrite.New(p.Placeholder, p.Headers, p.Schemes, p.AllowForeignCredentials)
 		if err != nil {
@@ -94,6 +102,20 @@ func (d *Daemon) start(src *source) {
 	ctx, stop := context.WithCancel(d.ctx)
 	src.stop = stop
 	go src.Run(ctx)
+}
+
+// watchTailnet keeps the tailnet up to date while a caller is recognised by
+// tag, and only then: other setups need no Tailscale.
+func (d *Daemon) watchTailnet(cfg *config.Config) {
+	switch needed := cfg.Access.UsesTags(); {
+	case needed && d.stopTailnet == nil && d.ctx != nil:
+		ctx, stop := context.WithCancel(d.ctx)
+		d.stopTailnet = stop
+		go d.tailnet.Run(ctx)
+	case !needed && d.stopTailnet != nil:
+		d.stopTailnet()
+		d.stopTailnet = nil
+	}
 }
 
 // Command is the token command of provider p.
@@ -173,6 +195,7 @@ func (d *Daemon) Serve(ctx context.Context, lis net.Listener, opts ...grpc.Serve
 	for _, src := range d.sources {
 		d.start(src)
 	}
+	d.watchTailnet(d.cfg)
 	d.mu.Unlock()
 
 	srv := grpc.NewServer(opts...)

@@ -94,11 +94,14 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	if err := checkConfig(ctx, client, cfg, out); errors.Is(err, errUnreachable) {
+	tailnet, err := checkConfig(ctx, client, cfg, out)
+	if errors.Is(err, errUnreachable) {
 		return fmt.Errorf("the service at %s is not reachable: %w\nstart it with `%s service install`, or run `%s serve` in a terminal", target, err, app.Name, app.Name)
 	} else if err != nil {
 		return err
 	}
+
+	tailnetErr := printTailnet(out, cfg, tailnet)
 
 	results := make([][]check, len(probes))
 	var wg sync.WaitGroup
@@ -124,24 +127,68 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 	if failed > 0 {
 		return fmt.Errorf("%d of %d providers checked are not working", failed, len(probes))
 	}
-	return nil
+	return tailnetErr
 }
 
-// checkConfig asks the service which config it runs with. A service that has
-// not picked up the file yet is given a moment to.
-func checkConfig(ctx context.Context, client transformv1.TransformServiceClient, cfg *config.Config, out io.Writer) error {
+// printTailnet says which machines the tags of each caller stand for.
+func printTailnet(out io.Writer, cfg *config.Config, s *server.TailnetStatus) error {
+	if s == nil {
+		return nil
+	}
+	var err error
+	if s.Error != "" {
+		fmt.Fprintf(out, "FAIL  tailscale: %s\n      callers recognised by tag get no token while it does not answer\n", s.Error)
+		err = errors.New("callers cannot be recognised by their Tailscale tags")
+	}
+	machines := map[string][]string{}
+	for _, m := range s.Machines {
+		if m.Error != "" {
+			fmt.Fprintf(out, "FAIL  %s: %s\n", m.Name, m.Error)
+			err = errors.New("a machine matches several callers")
+			continue
+		}
+		machines[m.Caller] = append(machines[m.Caller], m.Name)
+	}
+	for _, c := range cfg.Access.Callers {
+		switch names := machines[c.Name]; {
+		case len(c.Tags) == 0 || s.Error != "" && len(names) == 0:
+		case len(names) == 0:
+			fmt.Fprintf(out, "--    caller %s: no machine in the tailnet has %s\n", c.Name, strings.Join(c.Tags, " or "))
+		default:
+			fmt.Fprintf(out, "ok    caller %s (profile %s): %s\n", c.Name, c.Profile, strings.Join(names, ", "))
+		}
+	}
+	return err
+}
+
+// checkConfig asks the service which config it runs with, and what it knows
+// of the tailnet. A service that has not picked up the file yet is given a
+// moment to.
+func checkConfig(ctx context.Context, client transformv1.TransformServiceClient, cfg *config.Config, out io.Writer) (*server.TailnetStatus, error) {
 	ctx = metadata.AppendToOutgoingContext(ctx, server.StatusMetadata, "1")
 	deadline := time.Now().Add(watchInterval + time.Second)
 	for {
 		var header metadata.MD
 		_, err := client.TransformRequest(ctx, &transformv1.TransformRequestRequest{}, grpc.Header(&header))
 		if st, ok := grpcstatus.FromError(err); ok && st.Code() == codes.Unavailable {
-			return fmt.Errorf("%w: %s", errUnreachable, st.Message())
+			return nil, fmt.Errorf("%w: %s", errUnreachable, st.Message())
 		} else if err != nil {
-			return fmt.Errorf("asking the service for its config: %w", err)
+			return nil, fmt.Errorf("asking the service for its config: %w", err)
 		}
 		if v := header.Get(server.DigestMetadata); len(v) == 1 && v[0] == cfg.Digest() {
-			return nil
+			var s *server.TailnetStatus
+			if v := header.Get(server.TailnetMetadata); len(v) == 1 {
+				s = &server.TailnetStatus{}
+				if err := json.Unmarshal([]byte(v[0]), s); err != nil {
+					return nil, fmt.Errorf("reading what the service knows of the tailnet: %w", err)
+				}
+				// Just started, it may not have asked yet.
+				if s.Error == "" && len(s.Machines) == 0 && time.Now().Before(deadline) {
+					time.Sleep(200 * time.Millisecond)
+					continue
+				}
+			}
+			return s, nil
 		}
 		reason := header.Get(server.ReloadErrorMetadata)
 		if len(reason) == 0 && time.Now().Before(deadline) {
@@ -154,7 +201,7 @@ func checkConfig(ctx context.Context, client transformv1.TransformServiceClient,
 		} else {
 			fmt.Fprintf(out, "      fix: check that it was started with this config file, and restart it\n")
 		}
-		return errors.New("the service runs with a different config")
+		return nil, errors.New("the service runs with a different config")
 	}
 }
 

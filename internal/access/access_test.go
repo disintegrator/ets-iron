@@ -1,6 +1,7 @@
 package access
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 )
@@ -92,19 +93,19 @@ func TestIdentify(t *testing.T) {
 		{"", "", ""},
 		{"not an address", "", ""},
 	} {
-		s := p.Identify(tt.remote)
+		s := p.Identify(tt.remote, nil)
 		if s.Caller != tt.caller || s.ProfileName() != tt.profile {
 			t.Errorf("Identify(%q) = %q, %q", tt.remote, s.Caller, s.ProfileName())
 		}
 	}
-	if _, ok := p.Identify("100.64.0.12:1").Grant("github"); ok {
+	if _, ok := p.Identify("100.64.0.12:1", nil).Grant("github"); ok {
 		t.Error("an unlisted caller was granted a provider")
 	}
 	p.Default = "basic"
-	if s := p.Identify("100.64.0.12:1"); s.Caller != "" || s.ProfileName() != "basic" {
+	if s := p.Identify("100.64.0.12:1", nil); s.Caller != "" || s.ProfileName() != "basic" {
 		t.Errorf("default profile: %+v", s)
 	}
-	if _, ok := (&Policy{}).Identify("1.2.3.4:5").Grant("anything"); !ok {
+	if _, ok := (&Policy{}).Identify("1.2.3.4:5", nil).Grant("anything"); !ok {
 		t.Error("a policy without profiles grants everything")
 	}
 }
@@ -133,6 +134,62 @@ func TestValidatePath(t *testing.T) {
 	for _, bad := range []string{"", "a", "/a/**", "/a//b", "/../a", "/a?x=1", "/[a"} {
 		if ValidatePath(bad) == nil {
 			t.Errorf("ValidatePath(%q) accepted", bad)
+		}
+	}
+}
+
+func TestIdentifyByTag(t *testing.T) {
+	p := &Policy{
+		Profiles: []Profile{{Name: "work", Grants: []Grant{{Provider: "github"}}}, {Name: "limited"}, {Name: "basic", Grants: []Grant{{Provider: "github"}}}},
+		Callers: []Caller{
+			{Name: "vms", Tags: []string{"tag:vm", "tag:box"}, Profile: "work"},
+			{Name: "same", Tags: []string{"tag:same"}, Profile: "work"},
+			{Name: "ci", Tags: []string{"tag:ci"}, Profile: "limited"},
+			{Name: "exception", Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.9/32")}, Profile: "limited"},
+		},
+		Default: "basic",
+	}
+	down := errors.New("down")
+	tags := func(a netip.Addr) ([]string, error) {
+		switch a.String() {
+		case "100.64.0.1":
+			return []string{"tag:x", "tag:box"}, nil
+		case "100.64.0.2":
+			return []string{"tag:vm", "tag:same"}, nil
+		case "100.64.0.3":
+			return []string{"tag:vm", "tag:ci"}, nil
+		case "100.64.0.4":
+			return nil, down
+		case "100.64.0.9":
+			t.Error("looked up a machine that is listed by address")
+		}
+		return nil, nil
+	}
+	for _, tt := range []struct {
+		remote, caller, profile string
+		err                     error
+	}{
+		{"100.64.0.1:5", "vms", "work", nil},
+		{"100.64.0.2:5", "vms", "work", nil}, // two callers, one profile
+		{"100.64.0.3:5", "", "", ErrSeveralCallers},
+		{"100.64.0.4:5", "", "", down}, // not the default profile
+		{"100.64.0.5:5", "", "basic", nil},
+		{"100.64.0.9:5", "exception", "limited", nil},
+	} {
+		s := p.Identify(tt.remote, tags)
+		if s.Caller != tt.caller || s.ProfileName() != tt.profile || !errors.Is(s.Err, tt.err) {
+			t.Errorf("Identify(%s) = %+v", tt.remote, s)
+		}
+		if _, ok := s.Grant("github"); s.Err != nil && ok {
+			t.Errorf("%s: an unidentified caller was granted a provider", tt.remote)
+		}
+	}
+}
+
+func TestValidateTag(t *testing.T) {
+	for in, ok := range map[string]bool{"tag:my-sandbox": true, "tag:a1": true, "infra": false, "tag:": false, "tag:1a": false, "tag:a b": false, "tag:*": false} {
+		if (ValidateTag(in) == nil) != ok {
+			t.Errorf("ValidateTag(%q) = %v", in, ValidateTag(in))
 		}
 	}
 }

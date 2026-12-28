@@ -702,3 +702,47 @@ func TestTransformResponseSeveralProviders(t *testing.T) {
 		t.Errorf("reported: work %v, personal %v", work.reported(), personal.reported())
 	}
 }
+
+func TestCallersByTag(t *testing.T) {
+	tags := func(a netip.Addr) ([]string, error) {
+		switch a.String() {
+		case "100.64.0.1":
+			return []string{"tag:vm"}, nil
+		case "100.64.0.2":
+			return []string{"tag:vm", "tag:ci"}, nil
+		case "100.64.0.3":
+			return nil, errors.New("tailscale is not connected")
+		}
+		return nil, nil
+	}
+	client := serve(t, &Policy{
+		Providers: []*Provider{{Name: "github", Hosts: patterns(t, "api.github.com"), Rewriter: rewriter(t, ghPlaceholder, rewrite.Token), Tokens: &fakeTokens{token: ghToken}}},
+		Tags:      tags,
+		Access: &access.Policy{
+			Profiles: []access.Profile{{Name: "work", Grants: []access.Grant{{Provider: "github"}}}, {Name: "none"}},
+			Callers:  []access.Caller{{Name: "vms", Tags: []string{"tag:vm"}, Profile: "work"}, {Name: "ci", Tags: []string{"tag:ci"}, Profile: "none"}},
+		},
+	})
+	for _, tt := range []struct {
+		remote, auth, outcome string
+		status                int32
+	}{
+		{"100.64.0.1:1", "token " + ghPlaceholder, OutcomeInjected, 0},
+		{"100.64.0.2:1", "token " + ghPlaceholder, OutcomeRejected + ReasonNotGranted, 403},
+		{"100.64.0.3:1", "token " + ghPlaceholder, OutcomeRejected + ReasonCallerUnknown, 503},
+		{"100.64.0.4:1", "token " + ghPlaceholder, OutcomeRejected + ReasonNotGranted, 403},
+		// Not knowing the caller does not matter without a credential.
+		{"100.64.0.3:1", "", OutcomePassthrough, 0},
+	} {
+		var h map[string]*transformv1.HeaderValues
+		if tt.auth != "" {
+			h = headers("Authorization", tt.auth)
+		}
+		req := get("api.github.com", h)
+		req.Request.RemoteAddr = tt.remote
+		resp := call(t, client, req)
+		if a := resp.GetAnnotations(); a[AnnotationOutcome] != tt.outcome || resp.GetResponse().GetStatusCode() != tt.status {
+			t.Errorf("%s: %v, status %d", tt.remote, a, resp.GetResponse().GetStatusCode())
+		}
+	}
+}

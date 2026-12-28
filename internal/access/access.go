@@ -35,23 +35,31 @@ type Profile struct {
 	Grants []Grant
 }
 
-// Caller is a machine, or a network of them, that uses a profile.
+// Caller is one or more machines that use a profile, recognised by either
+// their addresses or their Tailscale tags.
 type Caller struct {
 	Name      string
 	Addresses []netip.Prefix
+	Tags      []string
 	Profile   string
 }
 
-// AddressList returns the caller's addresses, for messages.
-func (c Caller) AddressList() string {
-	s := make([]string, len(c.Addresses))
-	for i, a := range c.Addresses {
-		if s[i] = a.String(); a.IsSingleIP() {
-			s[i] = a.Addr().String()
+// Match says how the caller is recognised, for messages.
+func (c Caller) Match() string {
+	var s []string
+	for _, a := range c.Addresses {
+		if a.IsSingleIP() {
+			s = append(s, a.Addr().String())
+		} else {
+			s = append(s, a.String())
 		}
 	}
-	return strings.Join(s, ", ")
+	return strings.Join(append(s, c.Tags...), ", ")
 }
+
+// TagLookup returns the Tailscale tags of the machine with an address, none
+// for one that is not in the tailnet, and an error when it cannot tell.
+type TagLookup func(netip.Addr) ([]string, error)
 
 // Policy maps callers to profiles. A policy without profiles is open: every
 // caller may use every provider.
@@ -69,7 +77,10 @@ type Subject struct {
 	Caller string
 	// Profile is nil for a caller that has none.
 	Profile *Profile
-	open    bool
+	// Err is why it is not known who is calling, though someone listed might
+	// be. The subject can use nothing then, whatever the default is.
+	Err  error
+	open bool
 }
 
 // Open reports whether the policy has no profiles, and so grants everything.
@@ -85,9 +96,15 @@ func (p *Policy) Profile(name string) *Profile {
 	return nil
 }
 
+// UsesTags reports whether any caller is recognised by its tags.
+func (p *Policy) UsesTags() bool {
+	return slices.ContainsFunc(p.Callers, func(c Caller) bool { return len(c.Tags) > 0 })
+}
+
 // Identify returns the subject for a request's remote address, with or
-// without a port.
-func (p *Policy) Identify(remote string) Subject {
+// without a port. A caller listed by address comes before one listed by tag.
+// tags is used only if the policy has callers with tags.
+func (p *Policy) Identify(remote string, tags TagLookup) Subject {
 	if addr, ok := parseRemote(remote); ok {
 		for _, c := range p.Callers {
 			for _, prefix := range c.Addresses {
@@ -96,8 +113,42 @@ func (p *Policy) Identify(remote string) Subject {
 				}
 			}
 		}
+		if p.UsesTags() {
+			c, err := p.byTag(addr, tags)
+			if err != nil {
+				return Subject{Err: err}
+			}
+			if c != nil {
+				return Subject{Caller: c.Name, Profile: p.Profile(c.Profile)}
+			}
+		}
 	}
 	return Subject{Profile: p.Profile(p.Default), open: p.Open()}
+}
+
+// ErrSeveralCallers is wrapped by the error for a machine whose tags belong to
+// callers with different profiles.
+var ErrSeveralCallers = errors.New("its tags match several callers")
+
+func (p *Policy) byTag(addr netip.Addr, tags TagLookup) (*Caller, error) {
+	have, err := tags(addr)
+	if err != nil {
+		return nil, err
+	}
+	var found *Caller
+	for i := range p.Callers {
+		c := &p.Callers[i]
+		if !slices.ContainsFunc(c.Tags, func(t string) bool { return slices.Contains(have, t) }) {
+			continue
+		}
+		if found != nil && found.Profile != c.Profile {
+			return nil, fmt.Errorf("%w with different profiles, %q and %q; list its address in a caller of its own to choose", ErrSeveralCallers, found.Name, c.Name)
+		}
+		if found == nil {
+			found = c
+		}
+	}
+	return found, nil
 }
 
 // As returns a subject with the named profile, whoever is calling.
@@ -295,6 +346,20 @@ func MatchPath(pattern, reqPath string) bool {
 		}
 	}
 	return true
+}
+
+// ValidateTag checks the name of a Tailscale tag.
+func ValidateTag(s string) error {
+	name, ok := strings.CutPrefix(s, "tag:")
+	valid := ok && name != "" && (name[0] >= 'a' && name[0] <= 'z' || name[0] >= 'A' && name[0] <= 'Z')
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		valid = valid && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-')
+	}
+	if !valid {
+		return fmt.Errorf("%q is not a Tailscale tag such as \"tag:sandbox\"", s)
+	}
+	return nil
 }
 
 // ParseAddress parses an IP address or a CIDR prefix.

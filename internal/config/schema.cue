@@ -30,7 +30,7 @@
 //	profiles: reader: github: only: [
 //		{methods: ["GET", "HEAD"], paths: ["/repos/acme/*"]},
 //	]
-//	callers: build_vm: {addresses: ["100.64.0.11"], profile: "reader"}
+//	callers: build_vms: {tailscale: tags: ["tag:build"], profile: "reader"}
 
 #Config: {
 	// By name. At least one. CHECKED: names use letters, digits, "_", "-" and ".";
@@ -114,9 +114,11 @@
 	stubs?: [...{host!: string, path!: string}]
 }
 
-// Where a token comes from. CHECKED: exactly one of command, file and env. Never
-// write a token itself in this file.
+// Where a token comes from: exactly one of command, file and env. Never write a
+// token itself in this file.
 #Source: {
+	matchN(1, [{command!: _, ...}, {file!: _, ...}, {env!: _, ...}])
+
 	// A file with the token. Absolute, or from "~/".
 	file?: string
 
@@ -156,11 +158,22 @@
 	paths?: [...string]
 }]
 
-// A machine, or a network of them, as iron-proxy sees its address.
+// Machines that share a profile, recognised by exactly one of tailscale and
+// addresses. To recognise some by tag and some by address, write two callers with
+// the same profile.
 #Caller: {
-	// "100.64.0.11" or "100.64.0.0/24". CHECKED: not empty, and no address belongs to
-	// two callers.
-	addresses!: [...string]
+	matchN(1, [{tailscale!: _, ...}, {addresses!: _, ...}])
+
+	// Machines in this host's tailnet with any of these tags, such as "tag:sandbox".
+	// New machines need no change here. CHECKED: not empty, and no tag belongs to two
+	// callers. A machine whose tags match callers with different profiles is refused.
+	tailscale?: {tags!: [...string]}
+
+	// Machines with any of these addresses: "100.64.0.11" or "100.64.0.0/24". An
+	// address comes before a tag, which allows for exceptions. CHECKED: not empty, and
+	// no address belongs to two callers.
+	addresses?: [...string]
+
 	// CHECKED: it exists.
 	profile!: string
 }

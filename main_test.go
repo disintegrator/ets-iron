@@ -356,3 +356,48 @@ func TestConfigSchema(t *testing.T) {
 		t.Errorf("schema: %v\n%s", err, out.String())
 	}
 }
+
+func TestStatusCallersByTag(t *testing.T) {
+	f := newStatusFixture(t)
+	t.Setenv("PATH", f.dir+":/bin:/usr/bin")
+	tailnet := func(ciTags string) {
+		writeFile(t, filepath.Join(f.dir, "tailscale"), `#!/bin/sh
+echo '{"BackendState":"Running","CurrentTailnet":{"MagicDNSSuffix":"t.ts.net"},"Peer":{
+"a":{"DNSName":"vm1.t.ts.net.","TailscaleIPs":["100.64.0.1"],"Tags":["tag:vm"]},
+"b":{"DNSName":"vm2.t.ts.net.","TailscaleIPs":["100.64.0.2"],"Tags":["tag:vm"]},
+"c":{"DNSName":"ci.t.ts.net.","TailscaleIPs":["100.64.0.3"],"Tags":[`+ciTags+`]}}}'
+`, 0o755)
+	}
+	data, _ := os.ReadFile(f.config)
+	writeFile(t, f.config, string(data)+`
+profiles: {all: github: {}, few: github: only: [{methods: ["GET"]}]}
+callers: {
+	vms: {tailscale: tags: ["tag:vm"], profile: "all"}
+	ci: {tailscale: tags: ["tag:ci"], profile: "few"}
+	one: {addresses: ["100.64.0.2"], profile: "few"}
+}
+`, 0o600)
+
+	t.Run("matched", func(t *testing.T) {
+		tailnet(`"tag:x"`)
+		f.serve(t)
+		out, err := runStatusTo(t, "--config", f.config)
+		if err != nil || !strings.Contains(out, "ok    caller vms (profile all): vm1\n") || !strings.Contains(out, "--    caller ci: no machine in the tailnet has tag:ci\n") {
+			t.Errorf("status: %v\n%s", err, out)
+		}
+	})
+	t.Run("two callers", func(t *testing.T) {
+		tailnet(`"tag:vm","tag:ci"`)
+		f.serve(t)
+		if out, err := runStatusTo(t, "--config", f.config); err == nil || !strings.Contains(out, "FAIL  ci: its tags match several callers") {
+			t.Errorf("status: %v\n%s", err, out)
+		}
+	})
+	t.Run("tailscale down", func(t *testing.T) {
+		writeFile(t, filepath.Join(f.dir, "tailscale"), "#!/bin/sh\necho 'is Tailscale running?' >&2; exit 1\n", 0o755)
+		f.serve(t)
+		if out, err := runStatusTo(t, "--config", f.config); err == nil || !strings.Contains(out, "FAIL  tailscale: tailscale status: is Tailscale running?") {
+			t.Errorf("status: %v\n%s", err, out)
+		}
+	})
+}
