@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
 	transformv1 "github.com/disintegrator/ets-iron/gen/transform/v1"
@@ -38,6 +39,15 @@ import (
 	"github.com/disintegrator/ets-iron/internal/hostmatch"
 	"github.com/disintegrator/ets-iron/internal/redact"
 	"github.com/disintegrator/ets-iron/internal/rewrite"
+)
+
+// StatusMetadata is a gRPC metadata key with which `status` asks what config
+// the service runs with. The reply's header has DigestMetadata, and
+// ReloadErrorMetadata when the config file was edited but not accepted.
+const (
+	StatusMetadata      = "ets-iron-status"
+	DigestMetadata      = "ets-iron-config-digest"
+	ReloadErrorMetadata = "ets-iron-reload-error-bin"
 )
 
 // Annotations recorded in iron-proxy's audit log, under the transform's name.
@@ -124,6 +134,8 @@ type StubToken struct {
 type Policy struct {
 	Providers []*Provider
 	Access    *access.Policy
+	// Digest identifies the config this is, for StatusMetadata.
+	Digest string
 }
 
 // Server swaps placeholders for real tokens on matching requests.
@@ -131,6 +143,7 @@ type Server struct {
 	transformv1.UnimplementedTransformServiceServer
 
 	policy    atomic.Pointer[Policy]
+	reloadErr atomic.Pointer[string]
 	expiresIn int
 	log       *slog.Logger
 }
@@ -147,6 +160,18 @@ func New(policy *Policy, expiresIn int, log *slog.Logger) *Server {
 // SetPolicy replaces the policy for the requests that follow.
 func (s *Server) SetPolicy(p *Policy) { s.policy.Store(p) }
 
+// SetReloadError records why the config file on disk is not the one in use,
+// or "" when it is.
+func (s *Server) SetReloadError(msg string) { s.reloadErr.Store(&msg) }
+
+func (s *Server) sendStatus(ctx context.Context, p *Policy) {
+	md := metadata.Pairs(DigestMetadata, p.Digest)
+	if msg := s.reloadErr.Load(); msg != nil && *msg != "" {
+		md.Set(ReloadErrorMetadata, redact.Truncate(*msg, 2048))
+	}
+	_ = grpc.SetHeader(ctx, md)
+}
+
 // decision is one request being decided on.
 type decision struct {
 	*Server
@@ -159,6 +184,9 @@ type decision struct {
 // TransformRequest implements transform.v1.TransformService.
 func (s *Server) TransformRequest(ctx context.Context, in *transformv1.TransformRequestRequest) (*transformv1.TransformRequestResponse, error) {
 	c := &decision{Server: s, policy: s.policy.Load(), req: in.GetRequest()}
+	if len(metadata.ValueFromIncomingContext(ctx, StatusMetadata)) > 0 {
+		s.sendStatus(ctx, c.policy)
+	}
 	c.subject = c.policy.Access.Identify(c.req.GetRemoteAddr())
 	if v := metadata.ValueFromIncomingContext(ctx, ProfileMetadata); len(v) == 1 {
 		c.subject = c.policy.Access.As(v[0])

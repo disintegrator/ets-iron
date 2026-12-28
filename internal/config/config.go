@@ -3,6 +3,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -42,6 +44,8 @@ var DefaultSchemes = []rewrite.Scheme{rewrite.Bearer}
 type Config struct {
 	// File is the absolute path the config was loaded from.
 	File string
+	// Source is the content it was parsed from.
+	Source []byte
 	// Listen is the address to serve on; empty means the default socket.
 	Listen     string
 	SocketMode fs.FileMode
@@ -114,6 +118,12 @@ func (c *Config) Provider(name string) (*Provider, bool) {
 		}
 	}
 	return nil, false
+}
+
+// Digest identifies the content the config was parsed from.
+func (c *Config) Digest() string {
+	sum := sha256.Sum256(c.Source)
+	return hex.EncodeToString(sum[:])
 }
 
 // DefaultPath is $XDG_CONFIG_HOME/ets-iron/config.cue, or
@@ -230,7 +240,7 @@ func Parse(data []byte, path string) (*Config, error) {
 
 	var f settingsFile
 	decode(doc, &f)
-	cfg := &Config{File: path, Listen: strings.TrimSpace(f.Listen), SocketMode: DefaultSocketMode}
+	cfg := &Config{File: path, Source: data, Listen: strings.TrimSpace(f.Listen), SocketMode: DefaultSocketMode}
 	if f.SocketMode != "" {
 		mode, err := parseMode(f.SocketMode)
 		switch {

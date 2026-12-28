@@ -6,12 +6,18 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/disintegrator/ets-iron/internal/app"
 	"github.com/disintegrator/ets-iron/internal/config"
 	"github.com/disintegrator/ets-iron/internal/daemon"
 )
+
+// watchInterval is how often the config file is checked for changes.
+const watchInterval = 2 * time.Second
 
 func runServe(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet(app.Name+" serve", flag.ContinueOnError)
@@ -28,7 +34,8 @@ func runServe(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	level := cfg.LogLevel
+	level := &slog.LevelVar{}
+	level.Set(cfg.LogLevel)
 	if *logLevel != "" {
 		if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
 			return fmt.Errorf("--log-level: %w", err)
@@ -51,6 +58,15 @@ func runServe(ctx context.Context, args []string) error {
 		"listen", lis.Addr().Network()+"://"+lis.Addr().String(),
 		"config", cfg.File)
 	logConfig(log, cfg)
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	go d.Watch(ctx, watchInterval, hup, func(cfg *config.Config) {
+		if *logLevel == "" {
+			level.Set(cfg.LogLevel)
+		}
+		logConfig(log, cfg)
+	})
 	err = d.Serve(ctx, lis, opts...)
 	log.Info("stopped")
 	return err

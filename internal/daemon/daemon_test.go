@@ -105,6 +105,12 @@ func (f *fixture) setToken(t *testing.T, provider, token string) {
 
 func (f *fixture) serve(t *testing.T) transformv1.TransformServiceClient {
 	t.Helper()
+	_, client := f.serveDaemon(t)
+	return client
+}
+
+func (f *fixture) serveDaemon(t *testing.T) (*Daemon, transformv1.TransformServiceClient) {
+	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	d, err := New(f.cfg, log)
 	if err != nil {
@@ -133,7 +139,7 @@ func (f *fixture) serve(t *testing.T) transformv1.TransformServiceClient {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return transformv1.NewTransformServiceClient(conn)
+	return d, transformv1.NewTransformServiceClient(conn)
 }
 
 func send(t *testing.T, client transformv1.TransformServiceClient, method, host, path, auth string) *transformv1.TransformRequestResponse {

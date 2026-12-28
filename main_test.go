@@ -157,13 +157,49 @@ func TestStatusNotReachable(t *testing.T) {
 
 func TestStatusDetectsADifferentConfig(t *testing.T) {
 	f := newStatusFixture(t)
-	f.serve(t)
-	// The file is edited after the service started.
+	f.serve(t) // without watching the file
 	data, _ := os.ReadFile(f.config)
-	writeFile(t, f.config, strings.Replace(string(data), `"api.github.com", "github.com"`, `"ghe.example.com"`, 1), 0o600)
-	out, err := runStatusTo(t, "--config", f.config, "--provider", "github")
-	if err == nil || !strings.Contains(out, "untouched") || !strings.Contains(out, "restart it after editing") {
+	writeFile(t, f.config, string(data)+"// edited\n", 0o600)
+	out, err := runStatusTo(t, "--config", f.config)
+	if err == nil || !strings.Contains(err.Error(), "different config") || !strings.Contains(out, "does not use "+f.config) {
 		t.Fatalf("err = %v\n%s", err, out)
+	}
+}
+
+// Through `serve`: an edit is picked up, a broken one is reported and leaves
+// the service as it was.
+func TestServeReloads(t *testing.T) {
+	f := newStatusFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, []string{"serve", "--config", f.config}) }()
+	t.Cleanup(func() { cancel(); <-done })
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := runStatusTo(t, "--config", f.config, "--provider", "github"); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	data, _ := os.ReadFile(f.config)
+	writeFile(t, f.config, string(data)+profilesDoc, 0o600)
+	if out, err := runStatusTo(t, "--config", f.config); err != nil || !strings.Contains(out, "github (profile reader)") {
+		t.Errorf("after adding profiles: %v\n%s", err, out)
+	}
+
+	good := f.config + ".good"
+	writeFile(t, good, string(data)+profilesDoc, 0o600)
+	writeFile(t, f.config, string(data)+"profiles: x: nope: {}\n", 0o600)
+	time.Sleep(watchInterval + 500*time.Millisecond)
+	if out, err := runStatusTo(t, "--config", good); err != nil {
+		t.Errorf("a broken edit changed the running config: %v\n%s", err, out)
+	}
+	writeFile(t, f.config+".other", string(data), 0o600)
+	if out, err := runStatusTo(t, "--config", f.config+".other"); err == nil || !strings.Contains(out, `there is no provider "nope"`) {
+		t.Errorf("status does not say why the edit was not loaded: %v\n%s", err, out)
 	}
 }
 

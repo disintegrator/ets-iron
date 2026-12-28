@@ -94,6 +94,12 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
+	if err := checkConfig(ctx, client, cfg, out); errors.Is(err, errUnreachable) {
+		return fmt.Errorf("the service at %s is not reachable: %w\nstart it with `%s service install`, or run `%s serve` in a terminal", target, err, app.Name, app.Name)
+	} else if err != nil {
+		return err
+	}
+
 	results := make([][]check, len(probes))
 	var wg sync.WaitGroup
 	for i, p := range probes {
@@ -105,9 +111,6 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 	for i, checks := range results {
 		ok := true
 		for _, c := range checks {
-			if errors.Is(c.err, errUnreachable) {
-				return fmt.Errorf("the service at %s is not reachable: %v\nstart it with `%s service install`, or run `%s serve` in a terminal", target, c.detail, app.Name, app.Name)
-			}
 			printCheck(out, probes[i].label(), c)
 			ok = ok && c.err == nil
 		}
@@ -122,6 +125,37 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("%d of %d providers checked are not working", failed, len(probes))
 	}
 	return nil
+}
+
+// checkConfig asks the service which config it runs with. A service that has
+// not picked up the file yet is given a moment to.
+func checkConfig(ctx context.Context, client transformv1.TransformServiceClient, cfg *config.Config, out io.Writer) error {
+	ctx = metadata.AppendToOutgoingContext(ctx, server.StatusMetadata, "1")
+	deadline := time.Now().Add(watchInterval + time.Second)
+	for {
+		var header metadata.MD
+		_, err := client.TransformRequest(ctx, &transformv1.TransformRequestRequest{}, grpc.Header(&header))
+		if st, ok := grpcstatus.FromError(err); ok && st.Code() == codes.Unavailable {
+			return fmt.Errorf("%w: %s", errUnreachable, st.Message())
+		} else if err != nil {
+			return fmt.Errorf("asking the service for its config: %w", err)
+		}
+		if v := header.Get(server.DigestMetadata); len(v) == 1 && v[0] == cfg.Digest() {
+			return nil
+		}
+		reason := header.Get(server.ReloadErrorMetadata)
+		if len(reason) == 0 && time.Now().Before(deadline) {
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		fmt.Fprintf(out, "FAIL  config: the running service does not use %s as it is now\n", cfg.File)
+		if len(reason) == 1 {
+			fmt.Fprintf(out, "      it could not load an edit: %s\n", strings.ReplaceAll(reason[0], "\n", "\n      "))
+		} else {
+			fmt.Fprintf(out, "      fix: check that it was started with this config file, and restart it\n")
+		}
+		return errors.New("the service runs with a different config")
+	}
 }
 
 // probe checks one provider as a caller with some profile would use it.
@@ -290,14 +324,14 @@ func (pr probe) swap(ctx context.Context, client transformv1.TransformServiceCli
 		return c
 	case outcome == server.OutcomePassthrough:
 		c.err = fmt.Errorf("the service left a request to %s untouched", host)
-		c.fix = "the running service has a different config; restart it after editing " + cfg.File + " (`" + app.Name + " service install` does)"
+		c.fix = "the running service has a different config; check that it was started with " + cfg.File
 	case outcome == server.OutcomeRejected+server.ReasonTokenUnavailable:
 		c.err = errors.New("no token")
 		c.detail = resp.GetAnnotations()[server.AnnotationError]
 		c.fix = "make sure " + daemon.SourceCheck(cfg, p)
 	case resp.GetAction() == transformv1.TransformAction_TRANSFORM_ACTION_REJECT:
 		c.err = fmt.Errorf("the service rejected the probe with HTTP %d (%s)", resp.GetResponse().GetStatusCode(), outcome)
-		c.fix = "the running service may have a different config; restart it after editing " + cfg.File
+		c.fix = "the running service may have a different config; check that it was started with " + cfg.File
 	default:
 		c.err = fmt.Errorf("unexpected reply from the service (outcome %q, provider %q)", outcome, got)
 	}
@@ -329,16 +363,11 @@ func probeStub(ctx context.Context, client transformv1.TransformServiceClient, p
 		return c
 	}
 	c.err = fmt.Errorf("the service did not answer %s%s with the placeholder (outcome %q)", host, s.Path, outcome)
-	c.fix = "the running service has a different config; restart it after editing the config"
+	c.fix = "the running service has a different config; check which file it was started with"
 	return c
 }
 
 func rpcFailure(c check, err error) check {
-	if st, ok := grpcstatus.FromError(err); ok && st.Code() == codes.Unavailable {
-		c.err = errUnreachable
-		c.detail = st.Message()
-		return c
-	}
 	c.err = fmt.Errorf("probe failed: %w", err)
 	return c
 }

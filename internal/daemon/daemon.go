@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -25,29 +26,55 @@ import (
 
 // Daemon is a configured, not yet running, transform service.
 type Daemon struct {
+	server *server.Server
+	log    *slog.Logger
+
+	mu      sync.Mutex // guards the fields below
 	cfg     *config.Config
-	server  *server.Server
-	sources []*token.Source
-	log     *slog.Logger
+	sources map[string]*source // by provider name
+	ctx     context.Context    // the sources run in it; nil before Serve
+}
+
+// source is a provider's token source and what it was made from.
+type source struct {
+	*token.Source
+	key  sourceKey
+	stop context.CancelFunc // nil until it runs
 }
 
 // New builds the service for cfg. Nothing runs until Serve.
 func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	d := &Daemon{cfg: cfg, log: log}
-	var providers []*server.Provider
+	policy, sources, err := d.build(cfg)
+	if err != nil {
+		return nil, err
+	}
+	d.sources = sources
+	d.server = server.New(policy, config.StubExpiresIn, log)
+	return d, nil
+}
+
+// build makes the server's policy for cfg, reusing the sources whose
+// settings are the same.
+func (d *Daemon) build(cfg *config.Config) (*server.Policy, map[string]*source, error) {
+	sources := make(map[string]*source, len(cfg.Providers))
+	policy := &server.Policy{Access: &cfg.Access, Digest: cfg.Digest()}
 	for _, p := range cfg.Providers {
 		rw, err := rewrite.New(p.Placeholder, p.Headers, p.Schemes, p.AllowForeignCredentials)
 		if err != nil {
-			return nil, fmt.Errorf("provider %q: %w", p.Name, err)
+			return nil, nil, fmt.Errorf("provider %q: %w", p.Name, err)
 		}
-		src := token.NewSource(placeholderGuard(cfg, p), p.RefreshInterval, p.MaxTokenAge, log.With("provider", p.Name))
-		d.sources = append(d.sources, src)
+		src, key := d.sources[p.Name], keyOf(cfg, p)
+		if src == nil || !src.key.equal(key) {
+			src = &source{key: key, Source: token.NewSource(placeholderGuard(cfg, p), p.RefreshInterval, p.MaxTokenAge, d.log.With("provider", p.Name))}
+		}
+		sources[p.Name] = src
 
 		stubs := make([]server.Stub, len(p.Stubs))
 		for i, s := range p.Stubs {
 			stubs[i] = server.Stub{Host: s.Host, Path: s.Path}
 		}
-		providers = append(providers, &server.Provider{
+		policy.Providers = append(policy.Providers, &server.Provider{
 			Name:     p.Name,
 			Hosts:    p.Hosts,
 			Stubs:    stubs,
@@ -56,8 +83,17 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 			FixHint:  "On the host, make sure " + SourceCheck(cfg, p) + ".",
 		})
 	}
-	d.server = server.New(&server.Policy{Providers: providers, Access: &cfg.Access}, config.StubExpiresIn, log)
-	return d, nil
+	return policy, sources, nil
+}
+
+// start runs a source, once there is a context to run it in.
+func (d *Daemon) start(src *source) {
+	if d.ctx == nil {
+		return
+	}
+	ctx, stop := context.WithCancel(d.ctx)
+	src.stop = stop
+	go src.Run(ctx)
 }
 
 // Command is the token command of provider p.
@@ -132,9 +168,12 @@ func (d *Daemon) Server() *server.Server { return d.server }
 func (d *Daemon) Serve(ctx context.Context, lis net.Listener, opts ...grpc.ServerOption) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	d.mu.Lock()
+	d.ctx = ctx
 	for _, src := range d.sources {
-		go src.Run(ctx)
+		d.start(src)
 	}
+	d.mu.Unlock()
 
 	srv := grpc.NewServer(opts...)
 	transformv1.RegisterTransformServiceServer(srv, d.server)
