@@ -35,7 +35,7 @@ USAGE
 COMMANDS
   serve      Run the transform service in the foreground
   status     Check that a running service swaps each provider's placeholder
-  config     Check the config file and show what each caller can use (check)
+  config     Check the config file and show who can use what, or print its schema (check, schema)
   service    Manage the launchd agent / systemd user unit (install, uninstall, print)
   version    Print the version
 

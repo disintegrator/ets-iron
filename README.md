@@ -135,6 +135,20 @@ immediate). Providers whose source is unchanged keep their token. A file that is
 not valid is logged, and shown by `ets-iron status`; the service goes on with the
 config it had. Only `listen`, `socket_mode` and the TLS settings need a restart.
 
+`ets-iron config schema` prints the schema, with every field, its default and its
+rules in comments. That makes it the thing to give a coding agent: have it read the
+schema, write a draft, run `ets-iron config check --config <draft>` until that
+passes, and then replace the file. Do this on the host: a sandbox that can write the
+config can grant itself anything.
+
+CUE's own tools can use the schema too, but they see only the shape of the file. The
+rules marked `CHECKED` need `config check`.
+
+```sh
+{ ets-iron config schema; echo '#Config'; } > schema.cue
+cue vet -c schema.cue config.cue
+```
+
 ### Profiles and callers
 
 A **profile** lists the providers its callers can use:
@@ -450,6 +464,7 @@ expiry; the 401-triggered refresh covers a token that dies early, and
 | --- | --- |
 | `ets-iron serve [--config path] [--log-level level]` | run the service in the foreground |
 | `ets-iron config check [--config path]` | validate the config file and show what each profile can use |
+| `ets-iron config schema` | print the schema of the config file |
 | `ets-iron status [--config path] [--provider name] [--profile name]` | check the running service; exits 0 only when it runs with the config file as it is now, every provider checked swaps its placeholder and every stub answers with it |
 | `ets-iron service install [--config path] [--exe path]` | write the systemd user unit / launchd agent and (re)start it |
 | `ets-iron service print [--config path] [--exe path]` | show that definition without installing it |

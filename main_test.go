@@ -349,3 +349,10 @@ func TestConfigCheck(t *testing.T) {
 		t.Error("an invalid config passed")
 	}
 }
+
+func TestConfigSchema(t *testing.T) {
+	var out bytes.Buffer
+	if err := runConfig([]string{"schema"}, &out); err != nil || out.String() != config.Schema() || !strings.Contains(out.String(), "#Config: {") {
+		t.Errorf("schema: %v\n%s", err, out.String())
+	}
+}

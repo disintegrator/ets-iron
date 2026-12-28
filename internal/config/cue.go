@@ -10,10 +10,16 @@ import (
 	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/cuecontext"
 	cueerrors "cuelang.org/go/cue/errors"
+
+	"github.com/disintegrator/ets-iron/internal/app"
 )
 
 //go:embed schema.cue
 var schemaSource string
+
+// Schema returns the schema of the config file, as CUE with comments that
+// explain it.
+func Schema() string { return schemaSource }
 
 // evaluate compiles a config document and checks its shape. The document is
 // a single file: CUE's own packages can be imported, others cannot, so all
@@ -58,6 +64,7 @@ func shapeError(err error, path string) error {
 			errs = append(errs, errors.New(msg))
 		}
 	}
+	errs = append(errs, errors.New("(`"+app.Name+" config schema` prints the fields and what they mean)"))
 	return invalid(path, errs)
 }
 

@@ -16,6 +16,10 @@ const configUsage = `Work with the config file.
 
 USAGE
   ` + app.Name + ` config check [--config path]   Validate it and show what each profile can use
+  ` + app.Name + ` config schema                  Print the schema: every field, its default and its rules
+
+To edit the config, by hand or with a coding agent: read the schema, write a
+draft, check the draft, then replace the file. A running service picks it up.
 
 The check reads the file only: it fetches no token and does not contact a
 running service ('` + app.Name + ` status' does).
@@ -28,6 +32,12 @@ func runConfig(args []string, out io.Writer) error {
 	}
 	switch args[0] {
 	case "check":
+	case "schema":
+		if len(args) > 1 {
+			return fmt.Errorf("unexpected argument %q", args[1])
+		}
+		fmt.Fprint(out, config.Schema())
+		return nil
 	case "help", "-h", "--help":
 		fmt.Fprint(out, configUsage)
 		return nil

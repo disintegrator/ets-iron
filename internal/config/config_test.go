@@ -369,3 +369,43 @@ func TestLoad(t *testing.T) {
 		t.Errorf("File = %q, want the absolute path %q", cfg.File, path)
 	}
 }
+
+// The schema is what people and coding agents learn the format from.
+func TestSchemaExplainsItself(t *testing.T) {
+	// Its example is a valid config.
+	_, rest, ok := strings.Cut(Schema(), "// Example:\n//\n")
+	if !ok {
+		t.Fatal("no example")
+	}
+	var doc strings.Builder
+	for _, line := range strings.Split(rest, "\n") {
+		text, ok := strings.CutPrefix(line, "//\t")
+		if !ok {
+			break
+		}
+		doc.WriteString(text + "\n")
+	}
+	if cfg := parse(t, doc.String()); len(cfg.Access.Callers) != 1 {
+		t.Errorf("example = %+v", cfg)
+	}
+	// The values that only Go knows are spelled out, and so are the defaults.
+	for _, m := range methods {
+		if !strings.Contains(Schema(), m) {
+			t.Errorf("the schema does not mention the method %s", m)
+		}
+	}
+	for _, s := range []rewrite.Scheme{rewrite.Bearer, rewrite.Token, rewrite.Basic} {
+		if !strings.Contains(Schema(), `"`+string(s)+`"`) {
+			t.Errorf("the schema does not mention the scheme %s", s)
+		}
+	}
+	for text, d := range map[string]time.Duration{"2m": DefaultRefreshInterval, "8h": DefaultMaxTokenAge, "30s": DefaultCommandTimeout} {
+		if got, _ := time.ParseDuration(text); got != d {
+			t.Errorf("the schema says the default is %s, but it is %s", text, d)
+		}
+	}
+	_, err := Parse([]byte("nope: 1"), "/c.cue")
+	if err == nil || !strings.Contains(err.Error(), "config schema") {
+		t.Errorf("an unknown field does not point at the schema: %v", err)
+	}
+}
