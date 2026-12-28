@@ -416,7 +416,7 @@ that claims the host, whether or not the caller can use it. So a real credential
 The 403 and 503 bodies are JSON with the message both where GitHub clients look
 (`message`) and where Google clients look (`error.message`). Rejecting other
 credentials makes the proxy the only way to authenticate to those hosts; turn it
-off per provider with `allow_foreign_credentials = true`.
+off per provider with `allow_foreign_credentials: true`.
 
 ## Token refresh
 
