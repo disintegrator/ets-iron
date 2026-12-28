@@ -396,7 +396,11 @@ func (c *decision) rejectNotGranted(p *Provider) *transformv1.TransformRequestRe
 	c.log.Warn("rejected request the caller's profile does not cover", c.attrs(p.Name)...)
 	msg := "This machine has no profile that lets it use provider \"" + p.Name + "\"."
 	if c.subject.Profile != nil {
-		msg = "Profile \"" + c.subject.Profile.Name + "\" does not let this request (" + c.req.GetMethod() + " on " + c.host + ") use provider \"" + p.Name + "\"."
+		path := ""
+		if u, err := url.Parse(c.req.GetUrl()); err == nil {
+			path = u.Path
+		}
+		msg = "Profile \"" + c.subject.Profile.Name + "\" does not let this request (" + c.req.GetMethod() + " " + c.host + path + ") use provider \"" + p.Name + "\"."
 	}
 	return c.reject(http.StatusForbidden, p.Name, ReasonNotGranted, msg+" This is a policy on the host, not a problem with the credential.", "")
 }

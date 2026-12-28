@@ -657,6 +657,9 @@ func TestProfiles(t *testing.T) {
 			if tt.outcome == notGranted && resp.GetResponse().GetStatusCode() != 403 {
 				t.Errorf("status = %d", resp.GetResponse().GetStatusCode())
 			}
+			if tt.name == "path outside the grant" && !strings.Contains(string(resp.GetResponse().GetBody()), "GET api.github.com/repos/other/x") {
+				t.Errorf("body = %s; it says which request was refused", resp.GetResponse().GetBody())
+			}
 			if tt.remote == vm1 && (a[AnnotationCaller] != "vm1" || a[AnnotationProfile] != "work") {
 				t.Errorf("annotations = %v, want the caller and profile", a)
 			}
