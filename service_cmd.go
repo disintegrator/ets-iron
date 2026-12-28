@@ -27,7 +27,7 @@ USAGE
 The service runs '` + app.Name + ` serve --config <absolute config path>' with the PATH of
 the shell you install it from, so that provider commands given by name (gh,
 gcloud) are found as they are in your shell. Run 'install' again after
-editing the config or upgrading, to restart the service.
+upgrading, to restart the service; it picks up edits to the config by itself.
 `
 
 func runService(args []string) error {

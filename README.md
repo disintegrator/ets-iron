@@ -7,12 +7,14 @@ other services without ever holding a real token.
 The sandbox authenticates with **placeholders**. iron-proxy hands each request
 for a configured host to this service over gRPC, and the service swaps the
 placeholder for the real token that a CLI on the host prints: `gh auth token`,
-`gcloud auth print-access-token`, or any command you configure. Each such CLI is
-a **provider** in the config file.
+`gcloud auth print-access-token`, or any command you configure. Tokens can also
+come from a file or an environment variable. Each source is a **provider** in the
+config file, and **profiles** say which machine may use which providers, and for
+what.
 
 ```
 sandbox                                 iron-proxy                  ets-iron serve (host, runs as you)
-GH_TOKEN=__secret_github_token    ──►   grpc transform,       ──►   pick the provider by host, swap
+GH_TOKEN=__secret_github_token    ──►   grpc transform,       ──►   check the caller's profile, swap
 ADC: authorized_user stub file          rules: api.github.com,      placeholder → real token
                                         *.googleapis.com, …         token cache ◄── `gh auth token`,
                                                                     `gcloud auth print-access-token`, every 2m
@@ -39,7 +41,8 @@ never logs a token.
 
 ```sh
 mise install
-$EDITOR ~/.config/ets-iron/config.toml   # see Configuration below
+$EDITOR ~/.config/ets-iron/config.cue    # see Configuration below
+ets-iron config check                    # validates it, and shows who can use what
 ets-iron service install                 # systemd user unit on Linux, launchd agent on macOS
 ets-iron status                          # ok    github: swaps its placeholder on api.github.com …
 ```
@@ -50,46 +53,138 @@ Release assets are bare binaries named `ets-iron-<os>-<arch>` with a
 
 ## Configuration
 
-The config file is TOML, at `$XDG_CONFIG_HOME/ets-iron/config.toml`, or
-`~/.config/ets-iron/config.toml` when `XDG_CONFIG_HOME` is unset (on macOS too).
-Every command takes `--config <path>` to use another one.
+The config file is written in [CUE](https://cuelang.org), at
+`$XDG_CONFIG_HOME/ets-iron/config.cue`, or `~/.config/ets-iron/config.cue` when
+`XDG_CONFIG_HOME` is unset (on macOS too). Every command takes `--config <path>` to
+use another one. The smallest useful one has a single provider, and lets every
+caller use it:
 
-```toml
-# Optional top-level settings: listen, socket_mode, log_level, path, tls_cert, tls_key, client_ca
-
-[[provider]]
-name        = "github"
-command     = ["gh", "auth", "token", "--hostname", "github.com"]
-unset_env   = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
-placeholder = "__secret_github_token"
-hosts       = ["api.github.com", "github.com", "uploads.github.com"]
-schemes     = ["bearer", "token", "basic"]
-refresh_interval = "2m"
-max_token_age    = "8h"
-
-[[provider]]
-name        = "gcloud"
-command     = ["gcloud", "auth", "print-access-token"]
-unset_env   = ["CLOUDSDK_AUTH_ACCESS_TOKEN"]
-placeholder = "__secret_gcloud_token"
-hosts       = ["*.googleapis.com"]
-schemes     = ["bearer"]
-
-  [[provider.stub]]
-  host = "oauth2.googleapis.com"
-  path = "/token"
+```cue
+providers: github: {
+	placeholder: "__secret_github_token"
+	hosts: ["api.github.com", "github.com", "uploads.github.com"]
+	schemes: ["bearer", "token", "basic"]
+	source: {
+		command: ["gh", "auth", "token", "--hostname", "github.com"]
+		unset_env: ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+	}
+}
 ```
 
-Unknown keys are errors, and every problem in the file is reported at once.
-After editing the file, restart the service (`ets-iron service install` does).
+With several accounts and machines, add profiles and callers:
+
+```cue
+// Anything under "let" is only a name for reuse in this file.
+let github = {
+	placeholder: "__secret_github_token"
+	hosts: ["api.github.com", "github.com", "uploads.github.com"]
+	schemes: ["bearer", "token", "basic"]
+}
+
+providers: {
+	github_work: github & {source: file: "~/.secrets/github_work"}
+	github_personal: github & {source: {
+		command: ["gh", "auth", "token", "--hostname", "github.com"]
+		unset_env: ["GH_TOKEN", "GITHUB_TOKEN"]
+	}}
+	anthropic: {
+		placeholder: "__secret_anthropic_key"
+		hosts: ["api.anthropic.com"]
+		headers: ["x-api-key"]
+		source: file: "~/.secrets/anthropic"
+	}
+	gcloud: {
+		placeholder: "__secret_gcloud_token"
+		hosts: ["*.googleapis.com"]
+		source: {
+			command: ["gcloud", "auth", "print-access-token"]
+			unset_env: ["CLOUDSDK_AUTH_ACCESS_TOKEN"]
+		}
+		stubs: [{host: "oauth2.googleapis.com", path: "/token"}]
+	}
+}
+
+let base = {anthropic: {}} // {} sets no limits
+
+profiles: {
+	personal: base & {github_personal: {}, gcloud: {}}
+	work: base & {
+		github_work: only: [
+			{methods: ["GET", "HEAD"], paths: ["/repos/acme/*"]},
+			{methods: ["POST"], paths: ["/repos/acme/*/pulls"]},
+		]
+	}
+}
+
+callers: {
+	work_vm: {addresses: ["100.64.0.11"], profile: "work"}
+	laptop_vm: {addresses: ["100.64.0.12"], profile: "personal"}
+}
+```
+
+Both VMs export the same `GH_TOKEN=__secret_github_token`; which account it stands
+for depends on the VM.
+
+Names with only letters, digits and `_` need no quotes in CUE; others do
+(`"github-work"`). The file is self-contained: it can import CUE's own packages,
+such as `strings`, but no others. Unknown fields are errors. `ets-iron config
+check` prints what the file amounts to once CUE has put it together.
+
+Edits take effect within a few seconds, without a restart (`SIGHUP` makes it
+immediate). Providers whose source is unchanged keep their token. A file that is
+not valid is logged, and shown by `ets-iron status`; the service goes on with the
+config it had. Only `listen`, `socket_mode` and the TLS settings need a restart.
+
+### Profiles and callers
+
+A **profile** lists the providers its callers can use:
+
+- `github: {}` allows every request to the provider's hosts;
+- `github: only: [...]` allows the requests that match any entry of the list. An
+  entry has `methods`, `paths`, or both, and both must match.
+
+A profile can only narrow a provider: `hosts` of the provider still decides where its
+token may go. A profile built from another with `&` can add providers and limit those
+that had no limits, but not loosen a limit; CUE reports the conflict.
+
+A **caller** is one or more IP addresses or networks (`100.64.0.0/24`), with one
+profile. Addresses are what iron-proxy sees, so they identify a machine, not a
+process on it, and are only as good as the network: on a tailnet, a peer cannot use
+another's address. An address belongs to one caller.
+
+- **With no profiles** in the file, every caller can use every provider.
+- **With profiles**, a caller that is not listed can use nothing, unless
+  `default_profile` names a profile for it.
+- Within a profile, a placeholder on a host must mean one provider. Providers that
+  share both have to be in different profiles.
+
+`paths` patterns match segment by segment. `*` stands for anything within a segment;
+as the last segment it matches everything below, and the parent: `/repos/acme/*`
+matches `/repos/acme/web/pulls/1`, while `/repos/acme/*/pulls` matches only the pulls
+of one repository. A path that could be read in two ways (`..`, `//`, an encoded slash
+that changes the match) is not covered by any pattern. With `methods`, a method
+override header (`X-HTTP-Method-Override`) must name an allowed method too.
+
+What the limits do *not* do:
+
+- They limit the use of **tokens**, not access to hosts. A request without a
+  credential passes; blocking it is the job of iron-proxy's allowlist.
+- They do not see request bodies or query strings. GraphQL reads and writes are the
+  same `POST /graphql`, so `gh`, which uses GraphQL for much of what it does, cannot
+  be made read-only this way. Give the provider a token with fewer permissions
+  instead.
+- `git` over HTTPS reads with `POST /<owner>/<repo>.git/git-upload-pack` and writes
+  with `…/git-receive-pack`, so allow or leave out those paths rather than `POST`.
 
 ### Top-level settings
 
 | Key | Default | |
 | --- | --- | --- |
+| `providers` | required | by name: see [Provider settings](#provider-settings) |
+| `profiles`, `callers`, `default_profile` | none | see [Profiles and callers](#profiles-and-callers) |
 | `listen` | per-user Unix socket | `unix:///path` or `host:port`; see [Listening on TCP](#listening-on-tcp) |
-| `socket_mode` | `"0600"` | `"0660"` (or `0o660`) if iron-proxy runs as another user in your group; access for others is refused |
-| `log_level` | `info` | `debug` logs every swap (never the token) |
+| `socket_mode` | `"0600"` | `"0660"` if iron-proxy runs as another user in your group; access for others is refused |
+| `log_level` | `"info"` | `"debug"` logs every swap (never the token) |
 | `path` | none | directories searched for provider commands before `PATH`, and put in front of the commands' `PATH` |
 | `tls_cert`, `tls_key`, `client_ca` | none | TLS and mTLS for TCP listeners |
 
@@ -99,27 +194,58 @@ The default socket is `$XDG_RUNTIME_DIR/ets-iron/transform.sock` on Linux
 
 ### Provider settings
 
+The name is used in profiles, logs, audit annotations and `status --provider`.
+
 | Key | Default | |
 | --- | --- | --- |
-| `name` | required | used in logs, audit annotations and `status --provider` |
-| `command` | required | the program and arguments that print the current token on stdout |
-| `unset_env` | none | environment variables hidden from the command, so it reads its stored, refreshable login rather than a fixed token |
-| `env` | none | environment variables set for the command, e.g. `env = { CLOUDSDK_CONFIG = "/Users/me/.config/gcloud" }` |
-| `placeholder` | required | what the sandbox authenticates with; printable ASCII without spaces or `:`; one per provider |
+| `source` | required | where the token comes from: see [Token sources](#token-sources) |
+| `placeholder` | required | what the sandbox authenticates with; printable ASCII without spaces or `:` |
 | `hosts` | required | hosts the real token may be sent to: exact (`api.github.com`) or wildcards (`*.googleapis.com`) |
+| `headers` | `["Authorization"]` | headers the placeholder is swapped in; in any but `Authorization` it must be the whole value |
 | `schemes` | `["bearer"]` | `Authorization` schemes the placeholder is accepted in: `bearer`, `token` (gh) and `basic` (git, placeholder as password or username) |
-| `refresh_interval` | `"2m"` | how often the command runs |
-| `max_token_age` | `"8h"` | how long the last good token is used when the command keeps failing |
-| `command_timeout` | `"30s"` | after which the command and its children are killed |
+| `refresh_interval` | `"2m"` | how often the source is read |
+| `max_token_age` | `"8h"` | how long the last good token is used when the source keeps failing |
 | `allow_foreign_credentials` | `false` | forward requests that carry some other credential instead of rejecting them with 403 |
-| `[[provider.stub]]` | none | token endpoints the service answers itself; see [Stubbed token endpoints](#stubbed-token-endpoints) |
+| `stubs` | none | token endpoints the service answers itself; see [Stubbed token endpoints](#stubbed-token-endpoints) |
+
+Several providers can claim the same host. The placeholder picks one of them, among
+those the caller can use.
+
+### Token sources
+
+`source` has exactly one of:
+
+| Key | |
+| --- | --- |
+| `command` | the program and arguments that print the current token on stdout |
+| `file` | a file that contains the token, read again at every refresh |
+| `env` | an environment variable of the ets-iron process; a service does not get those of your shell |
+
+With `command` there are also:
+
+| Key | Default | |
+| --- | --- | --- |
+| `unset_env` | none | environment variables hidden from the command, so it reads its stored, refreshable login rather than a fixed token |
+| `set_env` | none | environment variables set for the command, e.g. `set_env: CLOUDSDK_CONFIG: "/Users/me/.config/gcloud"` |
+| `timeout` | `"30s"` | after which the command and its children are killed |
+
+When a command or file gives JSON, `json` says where the token is, and optionally when
+it expires (an RFC 3339 time with a zone, or a Unix time in seconds):
+
+```cue
+source: {
+	command: ["gcloud", "config", "config-helper", "--format=json"]
+	json: {token: "credential.access_token", expiry: "credential.token_expiry"}
+}
+```
+
+A token with an expiry is replaced from a minute before it, and never used after it.
 
 **Hosts** match the way iron-proxy's own rules do, so the two configs mean the
 same thing: matching ignores ASCII case and the port, and `*.googleapis.com`
 matches every subdomain at any depth *and* `googleapis.com` itself. Patterns
 broader than that (`*`, `*.com`, globs inside a name) are refused, as are hosts
-with non-ASCII characters. A host may belong to one provider only (overlapping
-patterns are an error), because the provider is chosen by the request's host.
+with non-ASCII characters.
 
 **The command** is looked up every time it runs: a name with a slash (or
 starting with `~/`) is used as is, a bare name is searched for in the
@@ -171,9 +297,9 @@ an error, which the check above makes harmless.
 
 The transform's annotations appear in iron-proxy's audit log under the
 transform's name: `outcome` (`injected`, `passthrough`, `stubbed`,
-`rejected:foreign-credential`, `rejected:token-unavailable`,
-`rejected:plaintext`), `provider`, and, for `token-unavailable`, `error`
-(redacted).
+`rejected:foreign-credential`, `rejected:not-granted`,
+`rejected:token-unavailable`, `rejected:plaintext`), `provider`, `caller`,
+`profile`, and, for `token-unavailable`, `error` (redacted).
 
 If the service is down, iron-proxy refuses the matching requests (a 502, or, for
 a client using it as an explicit proxy, the `CONNECT`, since the transform also
@@ -248,13 +374,15 @@ export GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/certs/ca-certificates.crt     #
 
 ## Stubbed token endpoints
 
-A provider's `[[provider.stub]]` entries name endpoints the service answers
+A provider's `stubs` name endpoints the service answers
 itself, with a `200` and
 `{"access_token":"<placeholder>","expires_in":3600,"token_type":"Bearer"}`.
 `host` is a host pattern as above; `path` is matched like iron-proxy's rule
 paths: exact (`/token`), a glob, or a prefix ending in `/*`. Stubs are checked
 before anything else, because the token endpoint usually also matches the
-provider's hosts.
+provider's hosts. A profile's `only` does not apply to them, as they hand out
+nothing but the placeholder; a caller that cannot use the provider at all gets a
+403.
 
 The gRPC transform contract has no "stub" action: a transform answers a request
 itself by returning `TRANSFORM_ACTION_REJECT` with a response. iron-proxy sends
@@ -272,13 +400,18 @@ service account key files.
 
 | Request | Result | `outcome` |
 | --- | --- | --- |
-| to a provider's stub endpoint | answered with the provider's placeholder, never forwarded | `stubbed` |
-| `Bearer`/`token <placeholder>`, or `Basic` with the placeholder as password or username, in one of the provider's `schemes` | placeholder replaced with the real token | `injected` |
-| no `Authorization` header | forwarded untouched | `passthrough` |
+| to the stub endpoint of a provider the caller can use | answered with the provider's placeholder, never forwarded | `stubbed` |
+| placeholder in one of the provider's `headers`, and for `Authorization` in one of its `schemes` | placeholder replaced with the real token | `injected` |
+| no credential in the headers that are checked | forwarded untouched | `passthrough` |
 | host that no provider claims | forwarded untouched, placeholder and all | `passthrough` |
-| any other credential: a real token, another provider's placeholder, the placeholder in a scheme not in `schemes` | rejected with 403 | `rejected:foreign-credential` |
+| any other credential: a real token, the placeholder of a provider for other hosts, the placeholder in a scheme not in `schemes` | rejected with 403 | `rejected:foreign-credential` |
+| placeholder of a provider that the caller's profile does not grant, or not for this request | rejected with 403 | `rejected:not-granted` |
 | placeholder on a request that did not reach iron-proxy over TLS (plain HTTP) | rejected with 403 | `rejected:plaintext` |
 | placeholder present but no usable token | rejected with 503 | `rejected:token-unavailable` |
+
+The headers checked are `Authorization` and those in `headers`, of every provider
+that claims the host, whether or not the caller can use it. So a real credential in
+`Authorization` is also refused on the hosts of a provider that uses `x-api-key`.
 
 The 403 and 503 bodies are JSON with the message both where GitHub clients look
 (`message`) and where Google clients look (`error.message`). Rejecting other
@@ -287,7 +420,7 @@ off per provider with `allow_foreign_credentials = true`.
 
 ## Token refresh
 
-Each provider's command runs when the service starts and then every
+Each provider's source is read when the service starts and then every
 `refresh_interval`, in the background, never on a request with a usable token.
 Providers are independent: one that fails does not hold up the others.
 
@@ -308,14 +441,16 @@ minutes left (`_CREDENTIALS_EXPIRY_WINDOW = '300s'` in gcloud 596.0.1), so keep
 the gcloud provider's `refresh_interval` under 5m; the default 2m means the
 cached token always has a few minutes left. gcloud takes a second or more to
 start, which is why it runs on a timer and not per request. Its output carries no
-expiry; the 401-triggered refresh covers a token that dies early.
+expiry; the 401-triggered refresh covers a token that dies early, and
+`gcloud config config-helper` (above) does give one.
 
 ## Commands
 
 | Command | |
 | --- | --- |
 | `ets-iron serve [--config path] [--log-level level]` | run the service in the foreground |
-| `ets-iron status [--config path] [--provider name]` | check the running service; exits 0 only when every provider checked swaps its placeholder and every stub answers with it |
+| `ets-iron config check [--config path]` | validate the config file and show what each profile can use |
+| `ets-iron status [--config path] [--provider name] [--profile name]` | check the running service; exits 0 only when it runs with the config file as it is now, every provider checked swaps its placeholder and every stub answers with it |
 | `ets-iron service install [--config path] [--exe path]` | write the systemd user unit / launchd agent and (re)start it |
 | `ets-iron service print [--config path] [--exe path]` | show that definition without installing it |
 | `ets-iron service uninstall` | stop the service and remove its definition |
@@ -324,8 +459,10 @@ expiry; the 401-triggered refresh covers a token that dies early.
 `status` sends the service, for each provider, the request iron-proxy would
 (the placeholder in the provider's first scheme, to its first exact host or the
 apex of its first wildcard) and a token request to each stub with a literal path.
+With profiles, it does so as a caller of the first profile that grants the provider,
+or of the one given with `--profile`, with a method and path the profile allows.
 It never prints a token. For a provider without a token it shows the command's
-error and the command to fix on the host. `status` also takes `--listen`, and
+error and what to fix on the host. `status` also takes `--listen`, and
 `--tls-ca`, `--tls-cert`, `--tls-key` for a TCP listener.
 
 ### Running as a service
@@ -364,10 +501,26 @@ target: "host.docker.internal:7443"
 tls: { enabled: true, ca_cert: /certs/ca.crt, cert: /certs/iron.crt, key: /certs/iron.key }
 ```
 
+## Upgrading from TOML
+
+Versions before the switch to CUE read `config.toml`. That file is no longer read;
+write a `config.cue` next to it, and point `--config` at it where a service
+definition names the old one. The settings are the same, in these places:
+
+| TOML | CUE |
+| --- | --- |
+| `key = value` | `key: value` |
+| `[[provider]]` with `name = "github"` | `providers: github: {…}` |
+| `command`, `unset_env` | `source: command`, `source: unset_env` |
+| `env` | `source: set_env` |
+| `command_timeout` | `source: timeout` |
+| `[[provider.stub]]` | `stubs: [{host: …, path: …}]` |
+
 ## What has and has not been verified
 
-Verified by tests, and end to end with iron-proxy 0.64.0 and 0.65.0 (installed
-with mise) in front of the service, using the configuration above, fake `gh` and
+Verified by tests, and, for the version before profiles and the CUE config, end to
+end with iron-proxy 0.64.0 and 0.65.0 (installed with mise) in front of the service,
+using fake `gh` and
 `gcloud` commands, and a stand-in upstream that records what it receives. Real
 clients, through iron-proxy:
 
@@ -413,7 +566,7 @@ gh attestation verify "$(mise which ets-iron)" --repo disintegrator/ets-iron
 ```sh
 mise install        # Go, buf, zizmor and communique at the pinned versions
 go test -race ./...
-go build -o ets-iron . && ./ets-iron serve --config ./config.toml
+go build -o ets-iron . && ./ets-iron serve --config ./config.cue
 go generate ./...   # regenerate gen/ from proto/
 ```
 
