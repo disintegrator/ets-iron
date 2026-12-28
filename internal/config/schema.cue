@@ -29,11 +29,16 @@
 	stubs?: [...{host!: string, path!: string}]
 }
 
+// Exactly one of command, file and env.
 #Source: {
+	file?: string
+	env?:  string
 	command?: [...string]
 	unset_env?: [...string]
 	set_env?: [string]: string
 	timeout?: string
+
+	json?: {token!: string, expiry?: string}
 }
 
 #Grant: only?: [...{

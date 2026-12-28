@@ -107,7 +107,7 @@ func TestStatus(t *testing.T) {
 		"ok    github: swaps its placeholder on api.github.com\n",
 		"FAIL  gcloud: no token\n",
 		"You do not currently have an active account selected.",
-		"fix: make sure `fakegcloud auth print-access-token` prints a token on the host",
+		"fix: make sure `fakegcloud auth print-access-token` prints a valid token",
 		"ok    gcloud: answers oauth2.googleapis.com/token with its placeholder\n",
 	} {
 		if !strings.Contains(out, want) {

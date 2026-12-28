@@ -172,6 +172,20 @@ func TestSocketModeForms(t *testing.T) {
 	}
 }
 
+func TestParseSources(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	for in, want := range map[string]Source{
+		`file: "~/.secrets/x"`: {File: filepath.Join(home, ".secrets/x")},
+		`{file: "/x.json", json: {token: "a.b", expiry: "a.c"}}`: {File: "/x.json", JSON: &JSONFields{Token: "a.b", Expiry: "a.c"}},
+		`env: "API_KEY"`:                     {Env: "API_KEY"},
+		`{command: ["c"], json: token: "t"}`: {Command: []string{"c"}, Timeout: DefaultCommandTimeout, JSON: &JSONFields{Token: "t"}},
+	} {
+		if got := parse(t, replaced(`command: ["tok"]`, in)).Providers[0].Source; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s = %+v, want %+v", in, got, want)
+		}
+	}
+}
+
 const minimal = `
 providers: p: {
 	placeholder: "ph"
@@ -210,8 +224,15 @@ func TestParseErrors(t *testing.T) {
 		{"relative tls file", "tls_cert: \"c.pem\"\n" + minimal, "tls_cert"},
 		{"bad name", replaced("p:", `"has space":`), `name "has space"`},
 		{"missing source", replaced(`source: command: ["tok"]`, ""), "providers.p.source: field is required but not present"},
-		{"empty source", replaced(`command: ["tok"]`, "{}"), "command is required"},
-		{"empty command", replaced(`["tok"]`, `[""]`), "command is required"},
+		{"empty source", replaced(`command: ["tok"]`, "{}"), "set one of command"},
+		{"two sources", with(`source: env: "TOKEN"`), "set one of command"},
+		{"empty command", replaced(`["tok"]`, `[""]`), "must name a program"},
+		{"relative file", replaced(`command: ["tok"]`, `file: "token"`), "source.file"},
+		{"env with command settings", replaced(`command: ["tok"]`, `{env: "TOKEN", timeout: "1s"}`), "apply only to command"},
+		{"env as JSON", replaced(`command: ["tok"]`, `{env: "TOKEN", json: token: "a"}`), "json applies only to command and file"},
+		{"bad env name", replaced(`command: ["tok"]`, `env: "A=B"`), "not an environment variable name"},
+		{"JSON without a token", with(`source: json: expiry: "a"`), "source.json.token: field is required"},
+		{"bad JSON path", with(`source: json: token: "a..b"`), "is not a path"},
 		{"relative command path", replaced(`["tok"]`, `["bin/tok"]`), "command[0]"},
 		{"missing placeholder", replaced(`placeholder: "ph"`, ""), "providers.p.placeholder: field is required"},
 		{"placeholder with colon", replaced(`"ph"`, `"a:b"`), "placeholder must not contain"},

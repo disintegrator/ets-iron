@@ -40,9 +40,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		if err != nil {
 			return nil, fmt.Errorf("provider %q: %w", p.Name, err)
 		}
-		cmd := Command(cfg, p)
-		src := token.NewSource(placeholderGuard(cmd, p.Placeholder), p.RefreshInterval, p.MaxTokenAge,
-			log.With("provider", p.Name))
+		src := token.NewSource(placeholderGuard(cfg, p), p.RefreshInterval, p.MaxTokenAge, log.With("provider", p.Name))
 		d.sources = append(d.sources, src)
 
 		stubs := make([]server.Stub, len(p.Stubs))
@@ -55,8 +53,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 			Stubs:    stubs,
 			Rewriter: rw,
 			Tokens:   src,
-			FixHint: "On the host, make sure `" + cmd.Display() + "` prints a token (log in again if it does not); " +
-				"requests work again within seconds of that, without restarting anything.",
+			FixHint:  "On the host, make sure " + SourceCheck(cfg, p) + ".",
 		})
 	}
 	d.server = server.New(&server.Policy{Providers: providers, Access: &cfg.Access}, config.StubExpiresIn, log)
@@ -71,26 +68,58 @@ func Command(cfg *config.Config, p config.Provider) token.Command {
 		Env:      p.Source.SetEnv,
 		Path:     cfg.Path,
 		Timeout:  p.Source.Timeout,
+		JSON:     (*token.JSONFields)(p.Source.JSON),
 		NotFoundHint: "install it, give its absolute path as the first element of command, or add its directory to the top-level path setting in " +
 			cfg.File + " (a service gets the PATH recorded by `" + app.Name + " service install`)",
 	}
 }
 
+func fetcher(cfg *config.Config, p config.Provider) token.Fetcher {
+	switch src := p.Source; {
+	case src.File != "":
+		return token.File{Path: src.File, JSON: (*token.JSONFields)(src.JSON)}.Fetch
+	case src.Env != "":
+		return token.Env{Name: src.Env}.Fetch
+	default:
+		return Command(cfg, p).Fetch
+	}
+}
+
 // DescribeSource says where provider p's token comes from.
 func DescribeSource(cfg *config.Config, p config.Provider) string {
-	return "command: " + Command(cfg, p).Display()
+	switch src := p.Source; {
+	case src.File != "":
+		return "file: " + src.File
+	case src.Env != "":
+		return "environment variable: " + src.Env
+	default:
+		return "command: " + Command(cfg, p).Display()
+	}
+}
+
+// SourceCheck finishes "make sure ..." for a provider without a token.
+func SourceCheck(cfg *config.Config, p config.Provider) string {
+	switch src := p.Source; {
+	case src.File != "":
+		return src.File + " contains a valid token; requests work again within seconds of that"
+	case src.Env != "":
+		return "the service was started with " + src.Env + " set to a valid token"
+	default:
+		return "`" + Command(cfg, p).Display() + "` prints a valid token (log in again if it does not); requests work again within seconds of that"
+	}
 }
 
 // placeholderGuard refuses a "token" that is the placeholder itself, which is
 // what a CLI prints when the placeholder reaches it through an environment
 // variable that unset_env does not cover.
-func placeholderGuard(cmd token.Command, placeholder string) token.Fetcher {
-	return func(ctx context.Context) (string, error) {
-		tok, err := cmd.Fetch(ctx)
-		if err == nil && tok == placeholder {
-			return "", fmt.Errorf("%s printed the placeholder, not a real token: it probably reads it from an environment variable; add that variable to unset_env", cmd.Display())
+func placeholderGuard(cfg *config.Config, p config.Provider) token.Fetcher {
+	fetch := fetcher(cfg, p)
+	return func(ctx context.Context) (token.Fetched, error) {
+		got, err := fetch(ctx)
+		if err == nil && got.Token == p.Placeholder {
+			return token.Fetched{}, fmt.Errorf("%s gave the placeholder, not a real token; if it is a command that reads it from an environment variable, add that variable to unset_env", DescribeSource(cfg, p))
 		}
-		return tok, err
+		return got, err
 	}
 }
 

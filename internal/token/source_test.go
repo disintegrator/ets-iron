@@ -18,11 +18,12 @@ type fakeFetch struct {
 	mu    sync.Mutex
 	token string
 	err   error
+	exp   time.Time
 	calls int
 	gate  chan struct{} // when set, each fetch waits for a value
 }
 
-func (f *fakeFetch) fetch(ctx context.Context) (string, error) {
+func (f *fakeFetch) fetch(ctx context.Context) (Fetched, error) {
 	f.mu.Lock()
 	gate := f.gate
 	f.mu.Unlock()
@@ -30,13 +31,13 @@ func (f *fakeFetch) fetch(ctx context.Context) (string, error) {
 		select {
 		case <-gate:
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return Fetched{}, ctx.Err()
 		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
-	return f.token, f.err
+	return Fetched{Token: f.token, Expiry: f.exp}, f.err
 }
 
 func (f *fakeFetch) set(token string, err error) {
@@ -321,4 +322,61 @@ func TestSourceLogsTransitionsNotValues(t *testing.T) {
 	if strings.Contains(out, "opaque-token") {
 		t.Errorf("a token value was logged:\n%s", out)
 	}
+}
+
+func TestSourceExpiry(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	f := &fakeFetch{token: "one", exp: now.Add(10 * time.Minute)}
+	s := NewSource(f.fetch, time.Hour, 8*time.Hour, quiet())
+	s.now = func() time.Time { return now }
+	s.waitLimit = time.Millisecond
+	ctx := context.Background()
+	if err := s.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.next(); got != 9*time.Minute {
+		t.Errorf("next fetch in %s, want a minute before the expiry", got)
+	}
+
+	// A failing source does not stretch the token's life.
+	f.set("", errors.New("logged out"))
+	now = now.Add(9*time.Minute + 50*time.Second)
+	_ = s.Refresh(ctx)
+	if tok, err := s.Token(ctx); err != nil || tok != "one" {
+		t.Errorf("before the expiry: %q, %v", tok, err)
+	}
+	if got := s.next(); got != s.minGap {
+		t.Errorf("next fetch in %s near the expiry, want %s", got, s.minGap)
+	}
+	now = now.Add(10 * time.Second)
+	if _, err := s.Token(ctx); err == nil || !strings.Contains(err.Error(), "expired") || !strings.Contains(err.Error(), "logged out") {
+		t.Errorf("at the expiry: %v", err)
+	}
+	if got := s.next(); got != time.Hour {
+		t.Errorf("next fetch in %s after the expiry, want the interval", got)
+	}
+
+	// A token that arrives expired is not used.
+	f.set("two", nil)
+	if err := s.Refresh(ctx); err == nil || strings.Contains(err.Error(), "two") {
+		t.Errorf("an expired token was accepted: %v", err)
+	}
+	f.exp = now.Add(2 * time.Hour)
+	if err := s.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := s.Token(ctx); err != nil || tok != "two" {
+		t.Errorf("after a new token: %q, %v", tok, err)
+	}
+	if got := s.next(); got != time.Hour {
+		t.Errorf("next fetch in %s, want the interval", got)
+	}
+}
+
+func TestSourceRunFetchesBeforeExpiry(t *testing.T) {
+	f := &fakeFetch{token: "one", exp: time.Now().Add(expiryLead + 30*time.Millisecond)}
+	s := NewSource(f.fetch, time.Hour, 8*time.Hour, quiet())
+	s.minGap = time.Millisecond
+	run(t, s)
+	eventually(t, "the token is fetched again well before the hourly tick", func() bool { return f.count() >= 2 })
 }

@@ -75,13 +75,26 @@ type Provider struct {
 	Stubs                   []Stub
 }
 
-// Source is where a provider's token comes from.
+// Source is where a provider's token comes from: one of Command, File and Env.
 type Source struct {
-	// Command prints the token.
+	// File is a file that contains the token.
+	File string
+	// Env is an environment variable of the service that holds it.
+	Env string
+	// JSON says where the token is in a command's output or a file, when
+	// that is JSON.
+	JSON *JSONFields
+	// Command prints the token. The fields below apply to it.
 	Command  []string
 	UnsetEnv []string
 	SetEnv   map[string]string
 	Timeout  time.Duration
+}
+
+// JSONFields are dotted paths into a JSON document.
+type JSONFields struct {
+	Token  string `json:"token"`
+	Expiry string `json:"expiry"`
 }
 
 // Stub is a token endpoint the service answers itself, with the provider's
@@ -177,6 +190,9 @@ type providerFile struct {
 }
 
 type sourceFile struct {
+	File     string            `json:"file"`
+	Env      string            `json:"env"`
+	JSON     *JSONFields       `json:"json"`
 	Command  []string          `json:"command"`
 	UnsetEnv []string          `json:"unset_env"`
 	SetEnv   map[string]string `json:"set_env"`
@@ -533,13 +549,52 @@ func parseProvider(name string, pf providerFile) (Provider, []error) {
 }
 
 func parseSource(sf sourceFile, duration func(string, string, time.Duration) time.Duration, fail func(string, ...any)) Source {
-	src := Source{
-		UnsetEnv: sf.UnsetEnv,
-		SetEnv:   sf.SetEnv,
-		Timeout:  duration("source.timeout", sf.Timeout, DefaultCommandTimeout),
+	src := Source{Env: sf.Env, JSON: sf.JSON}
+	kinds := 0
+	for _, set := range []bool{len(sf.Command) > 0, sf.File != "", sf.Env != ""} {
+		if set {
+			kinds++
+		}
 	}
-	if len(sf.Command) == 0 || strings.TrimSpace(sf.Command[0]) == "" {
-		fail("source: command is required: the program and arguments that print the token, such as [\"gh\", \"auth\", \"token\"]")
+	if kinds != 1 {
+		fail("source: set one of command (a program and arguments that print the token, such as [\"gh\", \"auth\", \"token\"]), file and env")
+		return src
+	}
+	if sf.JSON != nil {
+		for _, path := range []string{sf.JSON.Token, sf.JSON.Expiry} {
+			if path != "" && slices.Contains(strings.Split(path, "."), "") {
+				fail("source.json: %q is not a path such as \"credential.access_token\"", path)
+			}
+		}
+		if sf.JSON.Token == "" {
+			fail("source.json: token must not be empty")
+		}
+	}
+	if len(sf.Command) == 0 {
+		if sf.UnsetEnv != nil || sf.SetEnv != nil || sf.Timeout != "" {
+			fail("source: unset_env, set_env and timeout apply only to command")
+		}
+		if sf.File != "" {
+			abs, err := absPath(sf.File)
+			if err != nil {
+				fail("source.file: %v", err)
+			}
+			src.File = abs
+			return src
+		}
+		if err := validEnvName(sf.Env); err != nil {
+			fail("source.env: %v", err)
+		}
+		if sf.JSON != nil {
+			fail("source: json applies only to command and file")
+		}
+		return src
+	}
+
+	src.UnsetEnv, src.SetEnv = sf.UnsetEnv, sf.SetEnv
+	src.Timeout = duration("source.timeout", sf.Timeout, DefaultCommandTimeout)
+	if strings.TrimSpace(sf.Command[0]) == "" {
+		fail("source: command[0] must name a program")
 	} else {
 		src.Command = append([]string(nil), sf.Command...)
 		if exe := src.Command[0]; strings.ContainsRune(exe, '/') {

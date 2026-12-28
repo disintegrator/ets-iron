@@ -271,3 +271,47 @@ func TestListenRefusesUnsafeAddresses(t *testing.T) {
 	}
 	_ = lis.Close()
 }
+
+func TestServeOtherSources(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv("ETS_TEST_KEY", "sk-fromenv")
+	soon := time.Now().Add(1500 * time.Millisecond).Truncate(time.Second).Add(time.Second)
+	f.setToken(t, "json", `{"token":"T-one","expires":"`+soon.UTC().Format(time.RFC3339)+`"}`)
+	cfg, err := config.Parse([]byte(`
+listen: "unix://`+f.socket+`"
+providers: {
+	key: {placeholder: "k", hosts: ["a.example.com"], headers: ["x-api-key"], source: env: "ETS_TEST_KEY"}
+	file: {
+		placeholder: "f"
+		hosts: ["b.example.com"]
+		source: {file: "`+f.dir+`/json.token", json: {token: "token", expiry: "expires"}}
+	}
+}
+`), "/c.cue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cfg = cfg
+	client := f.serve(t)
+
+	resp, err := client.TransformRequest(context.Background(), &transformv1.TransformRequestRequest{
+		Context: &transformv1.TransformContext{Sni: "a.example.com"},
+		Request: &transformv1.HttpRequest{Method: "GET", Url: "https://a.example.com/", Host: "a.example.com",
+			Headers: map[string]*transformv1.HeaderValues{"X-Api-Key": {Values: []string{"k"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.GetModifiedRequest().GetHeaders()["X-Api-Key"].GetValues(); len(got) != 1 || got[0] != "sk-fromenv" {
+		t.Errorf("x-api-key = %v", got)
+	}
+
+	if got := swapped(send(t, client, "GET", "b.example.com", "/", "Bearer f")); got != "Bearer T-one" {
+		t.Fatalf("file token = %q", got)
+	}
+	time.Sleep(time.Until(soon) + 50*time.Millisecond)
+	resp = send(t, client, "GET", "b.example.com", "/", "Bearer f")
+	if resp.GetResponse().GetStatusCode() != 503 || !strings.Contains(resp.GetAnnotations()[server.AnnotationError], "expired") {
+		t.Errorf("after the expiry: %v", resp)
+	}
+}

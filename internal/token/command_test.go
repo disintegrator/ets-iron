@@ -29,7 +29,7 @@ func TestCommandFetch(t *testing.T) {
 
 	t.Run("returns trimmed output and passes the arguments", func(t *testing.T) {
 		gh := script(t, dir, "ok", `[ "$1 $2 $3 $4" = "auth token --hostname ghe.example.com" ] || exit 9; echo "  gho_fromgh  "`)
-		tok, err := Command{Argv: []string{gh, "auth", "token", "--hostname", "ghe.example.com"}}.Fetch(ctx)
+		tok, err := fetchToken(ctx, Command{Argv: []string{gh, "auth", "token", "--hostname", "ghe.example.com"}})
 		if err != nil || tok != "gho_fromgh" {
 			t.Fatalf("got %q, %v", tok, err)
 		}
@@ -40,7 +40,7 @@ func TestCommandFetch(t *testing.T) {
 		t.Setenv("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.fromenv")
 		t.Setenv("KEEP_ME", "kept")
 		cmd := script(t, dir, "env", `echo "stored${GH_TOKEN}${CLOUDSDK_AUTH_ACCESS_TOKEN}${KEEP_ME}"`)
-		tok, err := Command{Argv: []string{cmd}, UnsetEnv: []string{"GH_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN"}}.Fetch(ctx)
+		tok, err := fetchToken(ctx, Command{Argv: []string{cmd}, UnsetEnv: []string{"GH_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN"}})
 		if err != nil || tok != "storedkept" {
 			t.Fatalf("got %q, %v", tok, err)
 		}
@@ -49,7 +49,7 @@ func TestCommandFetch(t *testing.T) {
 	t.Run("sets env for the command", func(t *testing.T) {
 		t.Setenv("CLOUDSDK_CONFIG", "/from/the/service")
 		cmd := script(t, dir, "setenv", `echo "cfg=${CLOUDSDK_CONFIG}"`)
-		tok, err := Command{Argv: []string{cmd}, Env: map[string]string{"CLOUDSDK_CONFIG": "/from/config"}}.Fetch(ctx)
+		tok, err := fetchToken(ctx, Command{Argv: []string{cmd}, Env: map[string]string{"CLOUDSDK_CONFIG": "/from/config"}})
 		if err != nil || tok != "cfg=/from/config" {
 			t.Fatalf("got %q, %v", tok, err)
 		}
@@ -58,7 +58,7 @@ func TestCommandFetch(t *testing.T) {
 	t.Run("a warning on stderr does not matter when it succeeds", func(t *testing.T) {
 		// What gcloud does with --impersonate-service-account.
 		cmd := script(t, dir, "warn", `echo "WARNING: This command is using service account impersonation. All API calls will be executed as [sa@p.iam.gserviceaccount.com]." >&2; echo ya29.impersonated`)
-		tok, err := Command{Argv: []string{cmd, "auth", "print-access-token", "--impersonate-service-account=sa@p.iam.gserviceaccount.com"}}.Fetch(ctx)
+		tok, err := fetchToken(ctx, Command{Argv: []string{cmd, "auth", "print-access-token", "--impersonate-service-account=sa@p.iam.gserviceaccount.com"}})
 		if err != nil || tok != "ya29.impersonated" {
 			t.Fatalf("got %q, %v", tok, err)
 		}
@@ -130,11 +130,11 @@ func TestCommandLookup(t *testing.T) {
 
 	t.Run("bare names are looked up in path before PATH", func(t *testing.T) {
 		t.Setenv("PATH", pathDir)
-		tok, err := Command{Argv: []string{"fakecli"}, Path: []string{configDir}}.Fetch(ctx)
+		tok, err := fetchToken(ctx, Command{Argv: []string{"fakecli"}, Path: []string{configDir}})
 		if err != nil || tok != "from-config-path" {
 			t.Fatalf("got %q, %v", tok, err)
 		}
-		tok, err = Command{Argv: []string{"fakecli"}}.Fetch(ctx)
+		tok, err = fetchToken(ctx, Command{Argv: []string{"fakecli"}})
 		if err != nil || tok != "from-PATH" {
 			t.Fatalf("got %q, %v", tok, err)
 		}
@@ -142,7 +142,7 @@ func TestCommandLookup(t *testing.T) {
 
 	t.Run("path is prepended to the command's PATH", func(t *testing.T) {
 		t.Setenv("PATH", pathDir)
-		tok, err := Command{Argv: []string{"onlyinpath"}, Path: []string{otherDir}}.Fetch(ctx)
+		tok, err := fetchToken(ctx, Command{Argv: []string{"onlyinpath"}, Path: []string{otherDir}})
 		if want := otherDir + string(os.PathListSeparator) + pathDir; err != nil || tok != want {
 			t.Fatalf("got %q, %v; want %q", tok, err, want)
 		}
@@ -170,7 +170,7 @@ func TestCommandLookup(t *testing.T) {
 			t.Errorf("error with a long PATH = %v", err)
 		}
 		script(t, dir, "latecli", `echo installed-later`)
-		if tok, err := cmd.Fetch(ctx); err != nil || tok != "installed-later" {
+		if tok, err := fetchToken(ctx, cmd); err != nil || tok != "installed-later" {
 			t.Fatalf("after installing: got %q, %v", tok, err)
 		}
 		if err := cmd.Resolve(os.Environ()); err != nil {
@@ -189,7 +189,7 @@ func TestCommandLookup(t *testing.T) {
 
 	t.Run("absolute paths are used as given", func(t *testing.T) {
 		t.Setenv("PATH", "")
-		tok, err := Command{Argv: []string{filepath.Join(configDir, "fakecli")}}.Fetch(ctx)
+		tok, err := fetchToken(ctx, Command{Argv: []string{filepath.Join(configDir, "fakecli")}})
 		if err != nil || tok != "from-config-path" {
 			t.Fatalf("got %q, %v", tok, err)
 		}
@@ -226,4 +226,9 @@ func TestEnviron(t *testing.T) {
 	if strings.Join(dirs, ":") != "/cfg:/usr/bin:/bin" {
 		t.Errorf("dirs = %v", dirs)
 	}
+}
+
+func fetchToken(ctx context.Context, c Command) (string, error) {
+	f, err := c.Fetch(ctx)
+	return f.Token, err
 }

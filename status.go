@@ -294,7 +294,7 @@ func (pr probe) swap(ctx context.Context, client transformv1.TransformServiceCli
 	case outcome == server.OutcomeRejected+server.ReasonTokenUnavailable:
 		c.err = errors.New("no token")
 		c.detail = resp.GetAnnotations()[server.AnnotationError]
-		c.fix = "make sure `" + daemon.Command(cfg, p).Display() + "` prints a token on the host; the service picks it up without a restart"
+		c.fix = "make sure " + daemon.SourceCheck(cfg, p)
 	case resp.GetAction() == transformv1.TransformAction_TRANSFORM_ACTION_REJECT:
 		c.err = fmt.Errorf("the service rejected the probe with HTTP %d (%s)", resp.GetResponse().GetStatusCode(), outcome)
 		c.fix = "the running service may have a different config; restart it after editing " + cfg.File

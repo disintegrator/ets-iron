@@ -119,6 +119,13 @@ func serviceSpec(args []string, warn io.Writer) (service.Spec, string, error) {
 
 	path := servicePath(os.Getenv("PATH"))
 	for _, p := range cfg.Providers {
+		if p.Source.Env != "" {
+			fmt.Fprintf(warn, "warning: provider %q reads the environment variable %s, which the service does not get from your shell; "+
+				"use a file or command source, or set it in the service manager's environment\n", p.Name, p.Source.Env)
+		}
+		if len(p.Source.Command) == 0 {
+			continue
+		}
 		cmd := daemon.Command(cfg, p)
 		env := withPath(os.Environ(), path)
 		if err := cmd.Resolve(env); err != nil {

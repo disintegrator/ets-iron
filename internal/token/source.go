@@ -1,5 +1,6 @@
 // Package token keeps a provider's current token in memory by periodically
-// running the provider's command. Nothing is ever written to disk.
+// reading it from the provider's source: a command, a file or an environment
+// variable. Nothing is ever written to disk.
 package token
 
 import (
@@ -15,7 +16,7 @@ import (
 )
 
 // Fetcher obtains the current token from wherever it lives.
-type Fetcher func(ctx context.Context) (string, error)
+type Fetcher func(ctx context.Context) (Fetched, error)
 
 const (
 	// DefaultMinGap limits how often an out-of-schedule refresh may run.
@@ -24,6 +25,8 @@ const (
 	// first one after a start (gcloud is slow to start), or one it set off
 	// because there was no usable token.
 	DefaultWaitLimit = 20 * time.Second
+	// expiryLead is how long before a token's expiry a new one is fetched.
+	expiryLead = time.Minute
 )
 
 // Source caches the most recently fetched token and refreshes it in the
@@ -59,6 +62,7 @@ type Source struct {
 
 type entry struct {
 	token     string
+	expiry    time.Time // zero when not known
 	fetchedAt time.Time
 }
 
@@ -127,7 +131,26 @@ func (s *Source) usable() (string, error) {
 	if age := s.now().Sub(e.fetchedAt); age > s.maxAge {
 		return "", s.unavailable(fmt.Sprintf("token last confirmed %s ago, longer than max_token_age (%s)", age.Round(time.Second), s.maxAge))
 	}
+	if e.expired(s.now()) {
+		return "", s.unavailable(fmt.Sprintf("the token expired %s ago", s.now().Sub(e.expiry).Round(time.Second)))
+	}
 	return e.token, nil
+}
+
+func (e *entry) expired(now time.Time) bool {
+	return !e.expiry.IsZero() && !now.Before(e.expiry)
+}
+
+// next returns how long to wait before the next regular fetch: the interval,
+// or less when the token expires sooner than that. A token that has expired
+// already does not hurry it: whatever failed to replace it is retried at the
+// interval, and when a request needs the token.
+func (s *Source) next() time.Duration {
+	e := s.cur.Load()
+	if e == nil || e.expiry.IsZero() || e.expired(s.now()) {
+		return s.interval
+	}
+	return min(s.interval, max(e.expiry.Sub(s.now())-expiryLead, s.minGap))
 }
 
 // fetched returns a channel closed when the next fetch to finish does.
@@ -200,7 +223,11 @@ func (s *Source) Refresh(ctx context.Context) error {
 	defer s.finished()
 
 	s.lastAttempt.Store(s.now().UnixNano())
-	tok, err := s.fetch(ctx)
+	got, err := s.fetch(ctx)
+	tok := got.Token
+	if err == nil && !got.Expiry.IsZero() && !s.now().Before(got.Expiry) {
+		err = fmt.Errorf("got a token that expired at %s", got.Expiry.Format(time.RFC3339))
+	}
 	prev := s.cur.Load()
 	if err != nil {
 		known := []string{tok}
@@ -215,7 +242,7 @@ func (s *Source) Refresh(ctx context.Context) error {
 		return errors.New(msg)
 	}
 
-	s.cur.Store(&entry{token: tok, fetchedAt: s.now()})
+	s.cur.Store(&entry{token: tok, expiry: got.Expiry, fetchedAt: s.now()})
 	s.lastErr.Store(nil)
 	switch {
 	case s.lastFailure != "" || prev == nil:
@@ -249,8 +276,8 @@ func (s *Source) logFailure(msg string, prev *entry) {
 	}
 	s.lastFailure = msg
 	attrs := []any{"error", msg}
-	if prev != nil && s.now().Sub(prev.fetchedAt) <= s.maxAge {
-		attrs = append(attrs, "using", "the last good token until max_token_age")
+	if prev != nil && s.now().Sub(prev.fetchedAt) <= s.maxAge && !prev.expired(s.now()) {
+		attrs = append(attrs, "using", "the last good token until it expires or reaches max_token_age")
 	} else {
 		attrs = append(attrs, "using", "nothing: requests with the placeholder get 503 until a fetch succeeds")
 	}
@@ -258,10 +285,10 @@ func (s *Source) logFailure(msg string, prev *entry) {
 }
 
 // Run fetches the token right away and then every interval, and early when
-// asked to, until ctx is done.
+// asked to or when the token is about to expire, until ctx is done.
 func (s *Source) Run(ctx context.Context) {
 	_ = s.Refresh(ctx)
-	timer := time.NewTimer(s.interval)
+	timer := time.NewTimer(s.next())
 	defer timer.Stop()
 	for {
 		select {
@@ -291,6 +318,6 @@ func (s *Source) Run(ctx context.Context) {
 			}
 		}
 		_ = s.Refresh(ctx)
-		timer.Reset(s.interval)
+		timer.Reset(s.next())
 	}
 }

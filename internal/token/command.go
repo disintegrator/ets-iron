@@ -34,16 +34,19 @@ type Command struct {
 	Env      map[string]string
 	Path     []string
 	Timeout  time.Duration
+	// JSON says where the token is when the command prints JSON; nil means
+	// it prints the token alone.
+	JSON *JSONFields
 	// NotFoundHint is appended to the error when Argv[0] cannot be found.
 	NotFoundHint string
 }
 
 // Fetch implements Fetcher.
-func (c Command) Fetch(ctx context.Context) (string, error) {
+func (c Command) Fetch(ctx context.Context) (Fetched, error) {
 	name := c.Display()
 	exe, env, err := c.resolve(os.Environ())
 	if err != nil {
-		return "", err
+		return Fetched{}, err
 	}
 
 	timeout := c.Timeout
@@ -65,7 +68,7 @@ func (c Command) Fetch(ctx context.Context) (string, error) {
 	if err := cmd.Run(); err != nil {
 		out := strings.TrimSpace(stdout.String())
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "", fmt.Errorf("%s: timed out after %s", name, timeout)
+			return Fetched{}, fmt.Errorf("%s: timed out after %s", name, timeout)
 		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
@@ -73,11 +76,11 @@ func (c Command) Fetch(ctx context.Context) (string, error) {
 		} else {
 			msg = fmt.Sprintf("%s (%s)", msg, err)
 		}
-		return "", fmt.Errorf("%s: %s", name, redact.Truncate(redact.Text(msg, out), 1024))
+		return Fetched{}, fmt.Errorf("%s: %s", name, redact.Truncate(redact.Text(msg, out), 1024))
 	}
-	out := strings.TrimSpace(stdout.String())
-	if err := checkToken(out, stdout.overflow); err != nil {
-		return "", fmt.Errorf("%s: %w", name, err)
+	out, err := parseOutput(stdout.String(), stdout.overflow, c.JSON)
+	if err != nil {
+		return Fetched{}, fmt.Errorf("%s: %w", name, err)
 	}
 	return out, nil
 }
@@ -113,20 +116,20 @@ func (c Command) Display() string {
 	return strings.Join(parts, " ")
 }
 
-// checkToken accepts stdout that is a single token. The output itself never
+// checkToken accepts output that is a single token. The output itself never
 // appears in the error.
 func checkToken(out string, overflow bool) error {
 	switch {
 	case overflow:
-		return fmt.Errorf("printed more than %d bytes on stdout; expected only a token", maxOutput)
+		return fmt.Errorf("more than %d bytes of output; expected only a token", maxOutput)
 	case out == "":
-		return errors.New("printed nothing on stdout; expected a token")
+		return errors.New("no output; expected a token")
 	case strings.ContainsAny(out, "\r\n"):
-		return fmt.Errorf("printed %d lines on stdout; expected only a token", strings.Count(out, "\n")+1)
+		return fmt.Errorf("%d lines of output; expected only a token", strings.Count(out, "\n")+1)
 	}
 	for i := 0; i < len(out); i++ {
 		if out[i] < 0x21 || out[i] > 0x7e {
-			return errors.New("printed spaces or non-printable characters on stdout; expected only a token")
+			return errors.New("spaces or non-printable characters in the output; expected only a token")
 		}
 	}
 	return nil
