@@ -1,5 +1,5 @@
-// Package config loads and validates the TOML config file that declares the
-// providers.
+// Package config loads and validates the CUE config file that declares the
+// providers and who may use them.
 package config
 
 import (
@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/BurntSushi/toml"
+	"cuelang.org/go/cue"
 
+	"github.com/disintegrator/ets-iron/internal/access"
 	"github.com/disintegrator/ets-iron/internal/app"
 	"github.com/disintegrator/ets-iron/internal/hostmatch"
 	"github.com/disintegrator/ets-iron/internal/rewrite"
@@ -50,25 +52,36 @@ type Config struct {
 	// Path is searched for provider commands before PATH.
 	Path      []string
 	Providers []Provider
+	// Access says which callers may use which providers.
+	Access access.Policy
 }
 
-// Provider is one CLI that hands out tokens.
+// Provider is one source of tokens and the hosts they are for.
 type Provider struct {
 	Name        string
-	Command     []string
-	UnsetEnv    []string
-	Env         map[string]string
+	Source      Source
 	Placeholder string
 	Hosts       []hostmatch.Pattern
-	Schemes     []rewrite.Scheme
-	// RefreshInterval is how often the command runs.
+	// Headers are the headers the placeholder is accepted in.
+	Headers []string
+	// Schemes are the Authorization schemes it is accepted in.
+	Schemes []rewrite.Scheme
+	// RefreshInterval is how often the source is read.
 	RefreshInterval time.Duration
 	// MaxTokenAge is how long a token is used without a successful fetch
 	// confirming it.
 	MaxTokenAge             time.Duration
-	CommandTimeout          time.Duration
 	AllowForeignCredentials bool
 	Stubs                   []Stub
+}
+
+// Source is where a provider's token comes from.
+type Source struct {
+	// Command prints the token.
+	Command  []string
+	UnsetEnv []string
+	SetEnv   map[string]string
+	Timeout  time.Duration
 }
 
 // Stub is a token endpoint the service answers itself, with the provider's
@@ -90,18 +103,18 @@ func (c *Config) Provider(name string) (*Provider, bool) {
 	return nil, false
 }
 
-// DefaultPath is $XDG_CONFIG_HOME/ets-iron/config.toml, or
-// ~/.config/ets-iron/config.toml when XDG_CONFIG_HOME is unset, on Linux and
+// DefaultPath is $XDG_CONFIG_HOME/ets-iron/config.cue, or
+// ~/.config/ets-iron/config.cue when XDG_CONFIG_HOME is unset, on Linux and
 // macOS alike.
 func DefaultPath() (string, error) {
 	if dir := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
-		return filepath.Join(dir, app.Name, "config.toml"), nil
+		return filepath.Join(dir, app.Name, "config.cue"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("finding the config file: %w", err)
 	}
-	return filepath.Join(home, ".config", app.Name, "config.toml"), nil
+	return filepath.Join(home, ".config", app.Name, "config.cue"), nil
 }
 
 // Resolve returns path made absolute, or the default path when it is empty.
@@ -125,6 +138,9 @@ func Load(path string) (*Config, error) {
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		if old := filepath.Join(filepath.Dir(path), "config.toml"); isFile(old) {
+			return nil, fmt.Errorf("no config file at %s: the config file is written in CUE now, so %s is no longer read; see %s#upgrading-from-toml", path, old, app.URL)
+		}
 		return nil, fmt.Errorf("no config file at %s: create one (see %s#configuration) or pass --config", path, app.URL)
 	}
 	if err != nil {
@@ -133,63 +149,81 @@ func Load(path string) (*Config, error) {
 	return Parse(data, path)
 }
 
-// file mirrors the TOML document.
-type file struct {
-	Listen     string         `toml:"listen"`
-	SocketMode *fileMode      `toml:"socket_mode"`
-	LogLevel   string         `toml:"log_level"`
-	TLSCert    string         `toml:"tls_cert"`
-	TLSKey     string         `toml:"tls_key"`
-	ClientCA   string         `toml:"client_ca"`
-	Path       []string       `toml:"path"`
-	Providers  []providerFile `toml:"provider"`
+// The types below mirror schema.cue.
+type settingsFile struct {
+	Listen         string   `json:"listen"`
+	SocketMode     string   `json:"socket_mode"`
+	LogLevel       string   `json:"log_level"`
+	Path           []string `json:"path"`
+	TLSCert        string   `json:"tls_cert"`
+	TLSKey         string   `json:"tls_key"`
+	ClientCA       string   `json:"client_ca"`
+	DefaultProfile string   `json:"default_profile"`
 }
 
 type providerFile struct {
-	Name                    string            `toml:"name"`
-	Command                 []string          `toml:"command"`
-	UnsetEnv                []string          `toml:"unset_env"`
-	Env                     map[string]string `toml:"env"`
-	Placeholder             string            `toml:"placeholder"`
-	Hosts                   []string          `toml:"hosts"`
-	Schemes                 []string          `toml:"schemes"`
-	RefreshInterval         *duration         `toml:"refresh_interval"`
-	MaxTokenAge             *duration         `toml:"max_token_age"`
-	CommandTimeout          *duration         `toml:"command_timeout"`
-	AllowForeignCredentials bool              `toml:"allow_foreign_credentials"`
-	Stubs                   []stubFile        `toml:"stub"`
+	Placeholder             string     `json:"placeholder"`
+	Hosts                   []string   `json:"hosts"`
+	Source                  sourceFile `json:"source"`
+	Headers                 []string   `json:"headers"`
+	Schemes                 []string   `json:"schemes"`
+	RefreshInterval         string     `json:"refresh_interval"`
+	MaxTokenAge             string     `json:"max_token_age"`
+	AllowForeignCredentials bool       `json:"allow_foreign_credentials"`
+	Stubs                   []struct {
+		Host string `json:"host"`
+		Path string `json:"path"`
+	} `json:"stubs"`
 }
 
-type stubFile struct {
-	Host string `toml:"host"`
-	Path string `toml:"path"`
+type sourceFile struct {
+	Command  []string          `json:"command"`
+	UnsetEnv []string          `json:"unset_env"`
+	SetEnv   map[string]string `json:"set_env"`
+	Timeout  string            `json:"timeout"`
+}
+
+type limitFile struct {
+	Methods *[]string `json:"methods"`
+	Paths   *[]string `json:"paths"`
+}
+
+type callerFile struct {
+	Addresses []string `json:"addresses"`
+	Profile   string   `json:"profile"`
 }
 
 // Parse validates a config document. path is where it came from, for
 // messages.
 func Parse(data []byte, path string) (*Config, error) {
-	var f file
-	md, err := toml.Decode(string(data), &f)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+	if filepath.Ext(path) == ".toml" {
+		return nil, fmt.Errorf("%s: the config file is written in CUE now, not TOML: see %s#upgrading-from-toml", path, app.URL)
 	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, len(undecoded))
-		for i, k := range undecoded {
-			keys[i] = k.String()
-		}
-		return nil, fmt.Errorf("%s: unknown keys: %s", path, strings.Join(keys, ", "))
+	doc, err := evaluate(data, path)
+	if err != nil {
+		return nil, err
 	}
 
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
-
-	cfg := &Config{File: path, Listen: strings.TrimSpace(f.Listen), SocketMode: DefaultSocketMode}
-	if f.SocketMode != nil {
-		cfg.SocketMode = f.SocketMode.mode
-		if cfg.SocketMode&0o007 != 0 {
-			fail("socket_mode %04o must not grant access to other users; use 0660 to share the socket with your group", cfg.SocketMode)
+	decode := func(v cue.Value, out any) {
+		if err := v.Decode(out); err != nil {
+			fail("%v", err)
 		}
+	}
+
+	var f settingsFile
+	decode(doc, &f)
+	cfg := &Config{File: path, Listen: strings.TrimSpace(f.Listen), SocketMode: DefaultSocketMode}
+	if f.SocketMode != "" {
+		mode, err := parseMode(f.SocketMode)
+		switch {
+		case err != nil:
+			fail("%v", err)
+		case mode&0o007 != 0:
+			fail("socket_mode %04o must not grant access to other users; use 0660 to share the socket with your group", mode)
+		}
+		cfg.SocketMode = mode
 	}
 	if f.LogLevel != "" {
 		if err := cfg.LogLevel.UnmarshalText([]byte(f.LogLevel)); err != nil {
@@ -219,131 +253,223 @@ func Parse(data []byte, path string) (*Config, error) {
 		cfg.Path = append(cfg.Path, v)
 	}
 
-	if len(f.Providers) == 0 {
-		fail("no providers: add at least one [[provider]] table")
-	}
-	names := map[string]bool{}
-	placeholders := map[string]string{}
-	stubs := map[string]string{}
-	for i, pf := range f.Providers {
-		where := fmt.Sprintf("provider #%d", i+1)
-		if pf.Name != "" {
-			where = fmt.Sprintf("provider %q", pf.Name)
-		}
-		p, perrs := parseProvider(pf)
+	for _, e := range entries(doc, "providers") {
+		var pf providerFile
+		decode(e.value, &pf)
+		p, perrs := parseProvider(e.name, pf)
 		for _, err := range perrs {
-			fail("%s: %v", where, err)
-		}
-		if p.Name != "" {
-			if names[p.Name] {
-				fail("%s: the name is used by another provider", where)
-			}
-			names[p.Name] = true
-		}
-		if p.Placeholder != "" {
-			if other, ok := placeholders[p.Placeholder]; ok {
-				fail("%s: the placeholder is also used by provider %q; give each provider its own", where, other)
-			}
-			placeholders[p.Placeholder] = p.Name
-		}
-		for _, s := range p.Stubs {
-			key := s.Host.String() + s.Path
-			if other, ok := stubs[key]; ok {
-				fail("%s: stub %s%s is also declared by provider %q", where, s.Host, s.Path, other)
-			}
-			stubs[key] = p.Name
+			fail("providers.%s: %v", e.name, err)
 		}
 		cfg.Providers = append(cfg.Providers, p)
 	}
-
-	// A host may belong to one provider only: the provider is chosen by host.
-	for i := range cfg.Providers {
-		for j := i + 1; j < len(cfg.Providers); j++ {
-			a, b := &cfg.Providers[i], &cfg.Providers[j]
-			for _, ha := range a.Hosts {
-				for _, hb := range b.Hosts {
-					if hostmatch.Overlaps(ha, hb) {
-						fail("providers %q and %q both claim hosts matching %s and %s; a host may belong to one provider only", a.Name, b.Name, ha, hb)
-					}
-				}
-			}
-		}
+	if len(cfg.Providers) == 0 {
+		fail("no providers: add at least one under providers")
 	}
 
+	parseAccess(cfg, doc, f.DefaultProfile, decode, fail)
+
 	if len(errs) > 0 {
-		return nil, fmt.Errorf("%s is not valid:\n  %w", path, joinIndented(errs))
+		return nil, invalid(path, errs)
 	}
 	return cfg, nil
 }
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
-func parseProvider(pf providerFile) (Provider, []error) {
+func validName(name string) error {
+	if !namePattern.MatchString(name) {
+		return fmt.Errorf("name %q: use letters, digits, '.', '_' and '-'", name)
+	}
+	return nil
+}
+
+// methods are the request methods a limit can name.
+var methods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+
+// parseAccess reads the profiles and callers, and checks that within what
+// any one caller may use a placeholder means one provider.
+func parseAccess(cfg *Config, doc cue.Value, defaultProfile string, decode func(cue.Value, any), fail func(string, ...any)) {
+	for _, e := range entries(doc, "profiles") {
+		if err := validName(e.name); err != nil {
+			fail("profiles: %v", err)
+		}
+		profile := access.Profile{Name: e.name}
+		var granted []*Provider
+		for _, g := range entries(e.value, "") {
+			where := fmt.Sprintf("profiles.%s.%s", e.name, g.name)
+			p, ok := cfg.Provider(g.name)
+			if !ok {
+				fail("%s: there is no provider %q", where, g.name)
+				continue
+			}
+			granted = append(granted, p)
+			profile.Grants = append(profile.Grants, parseGrant(where, g, decode, fail))
+		}
+		checkConflicts(fmt.Sprintf("profiles.%s", e.name), granted, fail)
+		cfg.Access.Profiles = append(cfg.Access.Profiles, profile)
+	}
+
+	callers := entries(doc, "callers")
+	if len(cfg.Access.Profiles) == 0 {
+		// Every caller may use every provider.
+		all := make([]*Provider, len(cfg.Providers))
+		for i := range cfg.Providers {
+			all[i] = &cfg.Providers[i]
+		}
+		checkConflicts("without profiles every caller can use every provider", all, fail)
+		if len(callers) > 0 || defaultProfile != "" {
+			fail("callers and default_profile need profiles to refer to; add one under profiles")
+		}
+		return
+	}
+
+	if defaultProfile != "" && cfg.Access.Profile(defaultProfile) == nil {
+		fail("default_profile: there is no profile %q", defaultProfile)
+	}
+	cfg.Access.Default = defaultProfile
+	for _, e := range callers {
+		where := "callers." + e.name
+		if err := validName(e.name); err != nil {
+			fail("callers: %v", err)
+		}
+		var cf callerFile
+		decode(e.value, &cf)
+		c := access.Caller{Name: e.name, Profile: cf.Profile}
+		if cfg.Access.Profile(cf.Profile) == nil {
+			fail("%s: there is no profile %q", where, cf.Profile)
+		}
+		if len(cf.Addresses) == 0 {
+			fail("%s: addresses must not be empty", where)
+		}
+		for _, s := range cf.Addresses {
+			addr, err := access.ParseAddress(s)
+			if err != nil {
+				fail("%s: addresses: %v", where, err)
+				continue
+			}
+			for _, other := range cfg.Access.Callers {
+				for _, o := range other.Addresses {
+					if o.Overlaps(addr) {
+						fail("%s: address %s is also covered by caller %q (%s); an address belongs to one caller", where, s, other.Name, o)
+					}
+				}
+			}
+			c.Addresses = append(c.Addresses, addr)
+		}
+		cfg.Access.Callers = append(cfg.Access.Callers, c)
+	}
+}
+
+func parseGrant(where string, g entry, decode func(cue.Value, any), fail func(string, ...any)) access.Grant {
+	grant := access.Grant{Provider: g.name}
+	var gf struct {
+		Only *[]limitFile `json:"only"`
+	}
+	decode(g.value, &gf)
+	if gf.Only == nil {
+		return grant
+	}
+	if len(*gf.Only) == 0 {
+		fail("%s: only is empty; leave the provider out of the profile to deny it, or drop only to allow every request", where)
+	}
+	for i, lf := range *gf.Only {
+		at := fmt.Sprintf("%s.only[%d]", where, i)
+		var l access.Limit
+		if lf.Methods == nil && lf.Paths == nil {
+			fail("%s: set methods or paths; without either it allows every request", at)
+		}
+		if lf.Methods != nil {
+			if len(*lf.Methods) == 0 {
+				fail("%s: methods must not be empty", at)
+			}
+			for _, m := range *lf.Methods {
+				if !slices.Contains(methods, m) {
+					fail("%s: unknown method %q: use %s", at, m, strings.Join(methods, ", "))
+				}
+			}
+			l.Methods = *lf.Methods
+		}
+		if lf.Paths != nil {
+			if len(*lf.Paths) == 0 {
+				fail("%s: paths must not be empty", at)
+			}
+			for _, p := range *lf.Paths {
+				if err := access.ValidatePath(p); err != nil {
+					fail("%s: %v", at, err)
+				}
+			}
+			l.Paths = *lf.Paths
+		}
+		grant.Only = append(grant.Only, l)
+	}
+	return grant
+}
+
+// checkConflicts reports providers that one caller could not tell apart: on
+// the same host with the same placeholder, or with the same stub.
+func checkConflicts(where string, providers []*Provider, fail func(string, ...any)) {
+	for i, a := range providers {
+		for _, b := range providers[i+1:] {
+			if a.Placeholder == b.Placeholder {
+				if ha, hb, ok := overlap(a.Hosts, b.Hosts); ok {
+					fail("%s: providers %q and %q share a placeholder and both claim hosts matching %s and %s; give them different placeholders, or put them in different profiles", where, a.Name, b.Name, ha, hb)
+				}
+			}
+			for _, sa := range a.Stubs {
+				for _, sb := range b.Stubs {
+					if hostmatch.Overlaps(sa.Host, sb.Host) && sa.Path == sb.Path {
+						fail("%s: providers %q and %q both stub %s%s; only one can answer, so put them in different profiles", where, a.Name, b.Name, sb.Host, sb.Path)
+					}
+				}
+			}
+		}
+	}
+}
+
+func overlap(as, bs []hostmatch.Pattern) (a, b hostmatch.Pattern, ok bool) {
+	for _, a := range as {
+		for _, b := range bs {
+			if hostmatch.Overlaps(a, b) {
+				return a, b, true
+			}
+		}
+	}
+	return a, b, false
+}
+
+func parseProvider(name string, pf providerFile) (Provider, []error) {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+	duration := func(key, s string, def time.Duration) time.Duration {
+		if s == "" {
+			return def
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			fail("%s: %q is not a duration such as \"2m\" or \"90s\"", key, s)
+			return def
+		}
+		return d
+	}
 
 	p := Provider{
-		Name:                    pf.Name,
+		Name:                    name,
 		Placeholder:             pf.Placeholder,
-		RefreshInterval:         DefaultRefreshInterval,
-		MaxTokenAge:             DefaultMaxTokenAge,
-		CommandTimeout:          DefaultCommandTimeout,
+		RefreshInterval:         duration("refresh_interval", pf.RefreshInterval, DefaultRefreshInterval),
+		MaxTokenAge:             duration("max_token_age", pf.MaxTokenAge, DefaultMaxTokenAge),
 		AllowForeignCredentials: pf.AllowForeignCredentials,
 	}
-
-	switch {
-	case pf.Name == "":
-		fail("name is required")
-	case !namePattern.MatchString(pf.Name):
-		fail("name %q: use letters, digits, '.', '_' and '-'", pf.Name)
+	if err := validName(name); err != nil {
+		fail("%v", err)
 	}
-
-	switch {
-	case len(pf.Command) == 0 || strings.TrimSpace(pf.Command[0]) == "":
-		fail("command is required: the program and arguments that print the token, such as [\"gh\", \"auth\", \"token\"]")
-	default:
-		p.Command = append([]string(nil), pf.Command...)
-		exe := p.Command[0]
-		if strings.ContainsRune(exe, '/') {
-			abs, err := absPath(exe)
-			if err != nil {
-				fail("command[0]: %v; give a bare name to look it up in PATH", err)
-			}
-			p.Command[0] = abs
-		}
-	}
-
-	unset := map[string]bool{}
-	for _, name := range pf.UnsetEnv {
-		if err := validEnvName(name); err != nil {
-			fail("unset_env: %v", err)
-		}
-		unset[name] = true
-		p.UnsetEnv = append(p.UnsetEnv, name)
-	}
-	if len(pf.Env) > 0 {
-		p.Env = map[string]string{}
-	}
-	for name, value := range pf.Env {
-		switch err := validEnvName(name); {
-		case err != nil:
-			fail("env: %v", err)
-		case name == "PATH":
-			fail("env: set PATH with the top-level path setting instead")
-		case unset[name]:
-			fail("env: %s is also in unset_env", name)
-		case strings.ContainsRune(value, 0):
-			fail("env: %s contains a NUL byte", name)
-		}
-		p.Env[name] = value
-	}
+	p.Source = parseSource(pf.Source, duration, fail)
 
 	if err := rewrite.ValidatePlaceholder(pf.Placeholder); err != nil {
 		fail("%v", err)
 	}
 
 	if len(pf.Hosts) == 0 {
-		fail("hosts is required: the hosts the real token may be sent to")
+		fail("hosts must not be empty: list the hosts the real token may be sent to")
 	}
 	seen := map[string]bool{}
 	for _, h := range pf.Hosts {
@@ -358,7 +484,21 @@ func parseProvider(pf providerFile) (Provider, []error) {
 		}
 	}
 
-	if len(pf.Schemes) == 0 {
+	p.Headers = pf.Headers
+	if len(p.Headers) == 0 {
+		p.Headers = []string{rewrite.Authorization}
+	}
+	authorization := false
+	for _, h := range p.Headers {
+		if err := rewrite.ValidateHeader(h); err != nil {
+			fail("headers: %v", err)
+		}
+		authorization = authorization || strings.EqualFold(h, rewrite.Authorization)
+	}
+	switch {
+	case !authorization && len(pf.Schemes) > 0:
+		fail("schemes apply to the Authorization header, which headers does not list")
+	case authorization && len(pf.Schemes) == 0:
 		p.Schemes = append(p.Schemes, DefaultSchemes...)
 	}
 	for _, s := range pf.Schemes {
@@ -370,38 +510,67 @@ func parseProvider(pf providerFile) (Provider, []error) {
 		p.Schemes = append(p.Schemes, sc)
 	}
 
-	if pf.RefreshInterval != nil {
-		p.RefreshInterval = pf.RefreshInterval.d
-	}
-	if pf.MaxTokenAge != nil {
-		p.MaxTokenAge = pf.MaxTokenAge.d
-	}
-	if pf.CommandTimeout != nil {
-		p.CommandTimeout = pf.CommandTimeout.d
-	}
 	if p.RefreshInterval < time.Second {
 		fail("refresh_interval %s is too short; use at least 1s", p.RefreshInterval)
 	}
 	if p.MaxTokenAge <= p.RefreshInterval {
 		fail("max_token_age (%s) must be longer than refresh_interval (%s)", p.MaxTokenAge, p.RefreshInterval)
 	}
-	if p.CommandTimeout <= 0 {
-		fail("command_timeout must be positive")
-	}
 
 	for i, sf := range pf.Stubs {
 		host, err := hostmatch.Parse(sf.Host)
 		if err != nil {
-			fail("stub #%d: %v", i+1, err)
+			fail("stubs[%d]: %v", i, err)
 			continue
 		}
 		if err := hostmatch.ValidatePath(sf.Path); err != nil {
-			fail("stub #%d: %v", i+1, err)
+			fail("stubs[%d]: %v", i, err)
 			continue
 		}
 		p.Stubs = append(p.Stubs, Stub{Host: host, Path: sf.Path})
 	}
 	return p, errs
+}
+
+func parseSource(sf sourceFile, duration func(string, string, time.Duration) time.Duration, fail func(string, ...any)) Source {
+	src := Source{
+		UnsetEnv: sf.UnsetEnv,
+		SetEnv:   sf.SetEnv,
+		Timeout:  duration("source.timeout", sf.Timeout, DefaultCommandTimeout),
+	}
+	if len(sf.Command) == 0 || strings.TrimSpace(sf.Command[0]) == "" {
+		fail("source: command is required: the program and arguments that print the token, such as [\"gh\", \"auth\", \"token\"]")
+	} else {
+		src.Command = append([]string(nil), sf.Command...)
+		if exe := src.Command[0]; strings.ContainsRune(exe, '/') {
+			abs, err := absPath(exe)
+			if err != nil {
+				fail("source.command[0]: %v; give a bare name to look it up in PATH", err)
+			}
+			src.Command[0] = abs
+		}
+	}
+	for _, name := range sf.UnsetEnv {
+		if err := validEnvName(name); err != nil {
+			fail("source.unset_env: %v", err)
+		}
+	}
+	for name, value := range sf.SetEnv {
+		switch err := validEnvName(name); {
+		case err != nil:
+			fail("source.set_env: %v", err)
+		case name == "PATH":
+			fail("source.set_env: set PATH with the top-level path setting instead")
+		case slices.Contains(sf.UnsetEnv, name):
+			fail("source.set_env: %s is also in unset_env", name)
+		case strings.ContainsRune(value, 0):
+			fail("source.set_env: %s contains a NUL byte", name)
+		}
+	}
+	if src.Timeout <= 0 {
+		fail("source.timeout must be positive")
+	}
+	return src
 }
 
 func validEnvName(name string) error {
@@ -434,6 +603,11 @@ func expandHome(p string) (string, error) {
 	return filepath.Join(home, strings.TrimPrefix(p, "~")), nil
 }
 
+func isFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular()
+}
+
 func joinIndented(errs []error) error {
 	msgs := make([]string, len(errs))
 	for i, e := range errs {
@@ -442,46 +616,13 @@ func joinIndented(errs []error) error {
 	return errors.New(strings.Join(msgs, "\n  "))
 }
 
-// duration is a TOML string such as "2m" or "90s".
-type duration struct{ d time.Duration }
-
-func (d *duration) UnmarshalTOML(v any) error {
-	s, ok := v.(string)
-	if !ok {
-		return fmt.Errorf("%v is not a duration: write it as a string such as \"2m\" or \"90s\"", v)
-	}
-	parsed, err := time.ParseDuration(s)
+func parseMode(s string) (fs.FileMode, error) {
+	n, err := strconv.ParseUint(strings.TrimPrefix(s, "0o"), 8, 32)
 	if err != nil {
-		return fmt.Errorf("%q is not a duration such as \"2m\" or \"90s\"", s)
-	}
-	d.d = parsed
-	return nil
-}
-
-// fileMode is an octal file mode, as a string ("0660") or a TOML octal
-// integer (0o660).
-type fileMode struct{ mode fs.FileMode }
-
-func (m *fileMode) UnmarshalTOML(v any) error {
-	var n uint64
-	switch x := v.(type) {
-	case string:
-		parsed, err := strconv.ParseUint(strings.TrimPrefix(x, "0o"), 8, 32)
-		if err != nil {
-			return fmt.Errorf("socket_mode %q is not an octal file mode such as \"0600\"", x)
-		}
-		n = parsed
-	case int64:
-		if x < 0 {
-			return fmt.Errorf("socket_mode %d is negative", x)
-		}
-		n = uint64(x)
-	default:
-		return fmt.Errorf("socket_mode %v is not an octal file mode such as \"0600\"", v)
+		return 0, fmt.Errorf("socket_mode %q is not an octal file mode such as \"0600\"", s)
 	}
 	if n > 0o777 {
-		return fmt.Errorf("socket_mode %o is not a permission mode", n)
+		return 0, fmt.Errorf("socket_mode %s is not a permission mode", s)
 	}
-	m.mode = fs.FileMode(n)
-	return nil
+	return fs.FileMode(n), nil
 }

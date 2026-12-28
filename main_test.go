@@ -33,30 +33,27 @@ func newStatusFixture(t *testing.T) *statusFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	f := &statusFixture{dir: dir, config: filepath.Join(dir, "config.toml"), socket: filepath.Join(dir, "t.sock")}
+	f := &statusFixture{dir: dir, config: filepath.Join(dir, "config.cue"), socket: filepath.Join(dir, "t.sock")}
 	writeFile(t, filepath.Join(dir, "fakegh"), "#!/bin/sh\necho gho_fromfake\n", 0o755)
 	writeFile(t, filepath.Join(dir, "fakegcloud"), "#!/bin/sh\n[ -f \""+dir+"/loggedin\" ] || { echo 'ERROR: (gcloud.auth.print-access-token) You do not currently have an active account selected.' >&2; exit 1; }\necho ya29.fromfake\n", 0o755)
 	writeFile(t, f.config, `
-listen = "unix://`+f.socket+`"
-path = ["`+dir+`"]
-
-[[provider]]
-name = "github"
-command = ["fakegh", "auth", "token"]
-placeholder = "__secret_github_token"
-hosts = ["api.github.com", "github.com"]
-schemes = ["token", "bearer"]
-
-[[provider]]
-name = "gcloud"
-command = ["fakegcloud", "auth", "print-access-token"]
-placeholder = "__secret_gcloud_token"
-hosts = ["*.googleapis.com"]
-refresh_interval = "1s"
-
-  [[provider.stub]]
-  host = "oauth2.googleapis.com"
-  path = "/token"
+listen: "unix://`+f.socket+`"
+path: ["`+dir+`"]
+providers: {
+	github: {
+		source: command: ["fakegh", "auth", "token"]
+		placeholder: "__secret_github_token"
+		hosts: ["api.github.com", "github.com"]
+		schemes: ["token", "bearer"]
+	}
+	gcloud: {
+		source: command: ["fakegcloud", "auth", "print-access-token"]
+		placeholder: "__secret_gcloud_token"
+		hosts: ["*.googleapis.com"]
+		refresh_interval: "1s"
+		stubs: [{host: "oauth2.googleapis.com", path: "/token"}]
+	}
+}
 `, 0o600)
 	return f
 }
@@ -172,12 +169,12 @@ func TestStatusDetectsADifferentConfig(t *testing.T) {
 
 func TestProbeHelpers(t *testing.T) {
 	cfg, err := config.Parse([]byte(`
-[[provider]]
-name = "w"
-command = ["x"]
-placeholder = "ph"
-hosts = ["*.googleapis.com", "www.googleapis.example"]
-`), "/c.toml")
+providers: w: {
+	source: command: ["x"]
+	placeholder: "ph"
+	hosts: ["*.googleapis.com", "www.googleapis.example"]
+}
+`), "/c.cue")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +238,7 @@ func TestServiceSpec(t *testing.T) {
 	}
 
 	// An invalid config is refused: the service would not start.
-	writeFile(t, f.config, "[[provider]]\nname = \"x\"\n", 0o600)
+	writeFile(t, f.config, "providers: x: {}\n", 0o600)
 	if _, _, err := serviceSpec([]string{"--config", f.config}, &warn); err == nil {
 		t.Error("an invalid config was accepted")
 	}
@@ -254,7 +251,65 @@ func TestRunCommands(t *testing.T) {
 	if err := run(context.Background(), []string{"frobnicate"}); err == nil || !strings.Contains(err.Error(), "unknown command") {
 		t.Errorf("unknown command: %v", err)
 	}
-	if err := run(context.Background(), []string{"serve", "--config", filepath.Join(t.TempDir(), "missing.toml")}); err == nil || !strings.Contains(err.Error(), "no config file at") {
+	if err := run(context.Background(), []string{"serve", "--config", filepath.Join(t.TempDir(), "missing.cue")}); err == nil || !strings.Contains(err.Error(), "no config file at") {
 		t.Errorf("serve with a missing config: %v", err)
+	}
+}
+
+const profilesDoc = `
+profiles: {
+	reader: github: only: [{methods: ["GET"], paths: ["/repos/acme/*/pulls"]}]
+	writer: github: {}
+}
+callers: vm: {addresses: ["100.64.0.11"], profile: "reader"}
+`
+
+func TestStatusWithProfiles(t *testing.T) {
+	f := newStatusFixture(t)
+	data, _ := os.ReadFile(f.config)
+	writeFile(t, f.config, string(data)+profilesDoc, 0o600)
+	f.serve(t)
+
+	// The probe obeys the profile's limits.
+	out, err := runStatusTo(t, "--config", f.config)
+	if err != nil || !strings.Contains(out, "ok    github (profile reader): swaps") || !strings.Contains(out, "--    gcloud: not checked, no profile grants it") {
+		t.Errorf("status: %v\n%s", err, out)
+	}
+	if out, err := runStatusTo(t, "--config", f.config, "--profile", "writer"); err != nil || !strings.Contains(out, "ok    github (profile writer)") || strings.Contains(out, "gcloud") {
+		t.Errorf("--profile writer: %v\n%s", err, out)
+	}
+	if _, err := runStatusTo(t, "--config", f.config, "--profile", "nope"); err == nil || !strings.Contains(err.Error(), `no profile "nope"`) {
+		t.Errorf("--profile nope: %v", err)
+	}
+	if _, err := runStatusTo(t, "--config", f.config, "--profile", "writer", "--provider", "gcloud"); err == nil {
+		t.Error("a provider the profile does not grant passed")
+	}
+}
+
+func TestConfigCheck(t *testing.T) {
+	f := newStatusFixture(t)
+	var out bytes.Buffer
+	if err := runConfig([]string{"check", "--config", f.config}, &out); err != nil || !strings.Contains(out.String(), "no profiles: every caller can use every provider") {
+		t.Errorf("without profiles: %v\n%s", err, out.String())
+	}
+	data, _ := os.ReadFile(f.config)
+	writeFile(t, f.config, string(data)+profilesDoc, 0o600)
+	out.Reset()
+	if err := runConfig([]string{"check", "--config", f.config}, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"command: fakegh auth token\n",
+		"profile reader\n  caller vm (100.64.0.11)\n  can use github for only\n    GET on /repos/acme/*/pulls\n",
+		"profile writer\n  no caller has it\n  can use github for every request\n",
+		"every other caller can use nothing\n",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	writeFile(t, f.config, "providers: {}\n", 0o600)
+	if err := runConfig([]string{"check", "--config", f.config}, &out); err == nil {
+		t.Error("an invalid config passed")
 	}
 }

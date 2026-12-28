@@ -61,32 +61,28 @@ cat "`+dir+`/gcloud.token"`)
 	f := &fixture{dir: dir, socket: filepath.Join(dir, "s", "t.sock")}
 	f.setToken(t, "gh", "gho_first")
 	doc := `
-listen = "unix://` + f.socket + `"
-path = ["` + bin + `"]
-
-[[provider]]
-name = "github"
-command = ["fakegh"]
-unset_env = ["GH_TOKEN"]
-placeholder = "__secret_github_token"
-hosts = ["api.github.com", "github.com"]
-schemes = ["bearer", "token", "basic"]
-refresh_interval = "1s"
-max_token_age = "1h"
-
-[[provider]]
-name = "gcloud"
-command = ["fakegcloud", "auth", "print-access-token"]
-placeholder = "__secret_gcloud_token"
-hosts = ["*.googleapis.com"]
-refresh_interval = "1s"
-max_token_age = "1h"
-
-  [[provider.stub]]
-  host = "oauth2.googleapis.com"
-  path = "/token"
+listen: "unix://` + f.socket + `"
+path: ["` + bin + `"]
+providers: {
+	github: {
+		source: {command: ["fakegh"], unset_env: ["GH_TOKEN"]}
+		placeholder: "__secret_github_token"
+		hosts: ["api.github.com", "github.com"]
+		schemes: ["bearer", "token", "basic"]
+		refresh_interval: "1s"
+		max_token_age:    "1h"
+	}
+	gcloud: {
+		source: command: ["fakegcloud", "auth", "print-access-token"]
+		placeholder: "__secret_gcloud_token"
+		hosts: ["*.googleapis.com"]
+		refresh_interval: "1s"
+		max_token_age:    "1h"
+		stubs: [{host: "oauth2.googleapis.com", path: "/token"}]
+	}
+}
 `
-	cfg, err := config.Parse([]byte(doc), filepath.Join(dir, "config.toml"))
+	cfg, err := config.Parse([]byte(doc), filepath.Join(dir, "config.cue"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +231,7 @@ func TestServeRefusesPlaceholderAsToken(t *testing.T) {
 
 func TestServeMissingCommandRecovers(t *testing.T) {
 	f := newFixture(t)
-	f.cfg.Providers[1].Command = []string{"notinstalledyet"}
+	f.cfg.Providers[1].Source.Command = []string{"notinstalledyet"}
 	client := f.serve(t)
 
 	resp := send(t, client, "GET", "storage.googleapis.com", "/b", "Bearer __secret_gcloud_token")

@@ -17,9 +17,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	grpcstatus "google.golang.org/grpc/status"
 
 	transformv1 "github.com/disintegrator/ets-iron/gen/transform/v1"
+	"github.com/disintegrator/ets-iron/internal/access"
 	"github.com/disintegrator/ets-iron/internal/app"
 	"github.com/disintegrator/ets-iron/internal/config"
 	"github.com/disintegrator/ets-iron/internal/daemon"
@@ -39,8 +41,9 @@ func runStatus(ctx context.Context, args []string) error {
 
 func status(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet(app.Name+" status", flag.ContinueOnError)
-	configPath := fs.String("config", "", "config file (default $XDG_CONFIG_HOME/"+app.Name+"/config.toml)")
+	configPath := fs.String("config", "", "config file (default $XDG_CONFIG_HOME/"+app.Name+"/config.cue)")
 	only := fs.String("provider", "", "check this provider only")
+	profile := fs.String("profile", "", "check what this profile can use, as one of its callers")
 	addr := fs.String("listen", "", "address the service listens on (default: the config's)")
 	tlsCA := fs.String("tls-ca", "", "CA to verify the server with (enables TLS)")
 	tlsCert := fs.String("tls-cert", "", "client certificate for mTLS")
@@ -57,17 +60,9 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	providers := cfg.Providers
-	if *only != "" {
-		p, ok := cfg.Provider(*only)
-		if !ok {
-			names := make([]string, len(cfg.Providers))
-			for i, p := range cfg.Providers {
-				names[i] = p.Name
-			}
-			return fmt.Errorf("no provider %q in %s; it has %s", *only, cfg.File, strings.Join(names, ", "))
-		}
-		providers = []config.Provider{*p}
+	probes, unused, err := selectProbes(cfg, *only, *profile)
+	if err != nil {
+		return err
 	}
 
 	target := *addr
@@ -99,10 +94,10 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	results := make([][]check, len(providers))
+	results := make([][]check, len(probes))
 	var wg sync.WaitGroup
-	for i, p := range providers {
-		wg.Go(func() { results[i] = probeProvider(ctx, client, cfg, p) })
+	for i, p := range probes {
+		wg.Go(func() { results[i] = p.run(ctx, client, cfg) })
 	}
 	wg.Wait()
 
@@ -113,17 +108,81 @@ func status(ctx context.Context, args []string, out io.Writer) error {
 			if errors.Is(c.err, errUnreachable) {
 				return fmt.Errorf("the service at %s is not reachable: %v\nstart it with `%s service install`, or run `%s serve` in a terminal", target, c.detail, app.Name, app.Name)
 			}
-			printCheck(out, providers[i].Name, c)
+			printCheck(out, probes[i].label(), c)
 			ok = ok && c.err == nil
 		}
 		if !ok {
 			failed++
 		}
 	}
+	for _, name := range unused {
+		fmt.Fprintf(out, "--    %s: not checked, no profile grants it\n", name)
+	}
 	if failed > 0 {
-		return fmt.Errorf("%d of %d providers checked are not working", failed, len(providers))
+		return fmt.Errorf("%d of %d providers checked are not working", failed, len(probes))
 	}
 	return nil
+}
+
+// probe checks one provider as a caller with some profile would use it.
+type probe struct {
+	provider config.Provider
+	grant    access.Grant
+	profile  string // "" when the config has no profiles
+}
+
+func (p probe) label() string {
+	if p.profile == "" {
+		return p.provider.Name
+	}
+	return p.provider.Name + " (profile " + p.profile + ")"
+}
+
+// selectProbes picks what to check: the providers of one profile, or every
+// provider through the first profile that grants it. unused lists providers
+// that no profile grants.
+func selectProbes(cfg *config.Config, provider, profile string) (probes []probe, unused []string, err error) {
+	if provider != "" {
+		if _, ok := cfg.Provider(provider); !ok {
+			names := make([]string, len(cfg.Providers))
+			for i, p := range cfg.Providers {
+				names[i] = p.Name
+			}
+			return nil, nil, fmt.Errorf("no provider %q in %s; it has %s", provider, cfg.File, strings.Join(names, ", "))
+		}
+	}
+	profiles := cfg.Access.Profiles
+	if profile != "" {
+		p := cfg.Access.Profile(profile)
+		if p == nil {
+			return nil, nil, fmt.Errorf("no profile %q in %s", profile, cfg.File)
+		}
+		profiles = []access.Profile{*p}
+	}
+	for _, p := range cfg.Providers {
+		if provider != "" && p.Name != provider {
+			continue
+		}
+		if cfg.Access.Open() {
+			probes = append(probes, probe{provider: p})
+			continue
+		}
+		found := false
+		for _, pr := range profiles {
+			if grant, ok := cfg.Access.As(pr.Name).Grant(p.Name); ok {
+				probes = append(probes, probe{provider: p, grant: grant, profile: pr.Name})
+				found = true
+				break
+			}
+		}
+		if !found && (profile == "" || provider != "") {
+			unused = append(unused, p.Name)
+		}
+	}
+	if len(probes) == 0 {
+		return nil, nil, errors.New("nothing to check: no profile selected grants a provider selected")
+	}
+	return probes, unused, nil
 }
 
 type check struct {
@@ -150,11 +209,14 @@ func printCheck(w io.Writer, provider string, c check) {
 	}
 }
 
-func probeProvider(ctx context.Context, client transformv1.TransformServiceClient, cfg *config.Config, p config.Provider) []check {
-	checks := []check{probeSwap(ctx, client, cfg, p)}
-	for _, s := range p.Stubs {
+func (p probe) run(ctx context.Context, client transformv1.TransformServiceClient, cfg *config.Config) []check {
+	if p.profile != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, server.ProfileMetadata, p.profile)
+	}
+	checks := []check{p.swap(ctx, client, cfg)}
+	for _, s := range p.provider.Stubs {
 		if hostmatch.IsLiteralPath(s.Path) {
-			checks = append(checks, probeStub(ctx, client, p, s))
+			checks = append(checks, probeStub(ctx, client, p.provider, s))
 		}
 	}
 	return checks
@@ -171,6 +233,16 @@ func probeHost(p config.Provider) string {
 	return p.Hosts[0].Example()
 }
 
+// probeHeader is the header, and its value, that the provider's client would
+// authenticate with.
+func probeHeader(p config.Provider) (name, value string) {
+	name = p.Headers[0]
+	if strings.EqualFold(name, rewrite.Authorization) {
+		return name, probeAuthorization(p.Schemes[0], p.Placeholder)
+	}
+	return name, p.Placeholder
+}
+
 func probeAuthorization(scheme rewrite.Scheme, placeholder string) string {
 	switch scheme {
 	case rewrite.Token:
@@ -182,19 +254,26 @@ func probeAuthorization(scheme rewrite.Scheme, placeholder string) string {
 	}
 }
 
-func probeSwap(ctx context.Context, client transformv1.TransformServiceClient, cfg *config.Config, p config.Provider) check {
+func (pr probe) swap(ctx context.Context, client transformv1.TransformServiceClient, cfg *config.Config) check {
+	p := pr.provider
 	host := probeHost(p)
 	c := check{what: "swaps its placeholder on " + host}
+	method, path, ok := pr.grant.Example()
+	if !ok {
+		c.err = errors.New("no request to probe with could be made from the profile's paths")
+		return c
+	}
+	header, value := probeHeader(p)
 	resp, err := client.TransformRequest(ctx, &transformv1.TransformRequestRequest{
 		// As iron-proxy does for a request it intercepted over TLS: the
 		// service only swaps placeholders on those.
 		Context: &transformv1.TransformContext{Sni: host},
 		Request: &transformv1.HttpRequest{
-			Method: "GET",
-			Url:    "https://" + host + "/",
+			Method: method,
+			Url:    "https://" + host + path,
 			Host:   host,
 			Headers: map[string]*transformv1.HeaderValues{
-				"Authorization": {Values: []string{probeAuthorization(p.Schemes[0], p.Placeholder)}},
+				header: {Values: []string{value}},
 			},
 		},
 	})
@@ -204,7 +283,7 @@ func probeSwap(ctx context.Context, client transformv1.TransformServiceClient, c
 
 	outcome := resp.GetAnnotations()[server.AnnotationOutcome]
 	got := resp.GetAnnotations()[server.AnnotationProvider]
-	auth := resp.GetModifiedRequest().GetHeaders()["Authorization"].GetValues()
+	auth := resp.GetModifiedRequest().GetHeaders()[header].GetValues()
 	switch {
 	case resp.GetAction() == transformv1.TransformAction_TRANSFORM_ACTION_CONTINUE && outcome == server.OutcomeInjected &&
 		got == p.Name && len(auth) == 1 && !strings.Contains(auth[0], p.Placeholder):
@@ -212,7 +291,7 @@ func probeSwap(ctx context.Context, client transformv1.TransformServiceClient, c
 	case outcome == server.OutcomePassthrough:
 		c.err = fmt.Errorf("the service left a request to %s untouched", host)
 		c.fix = "the running service has a different config; restart it after editing " + cfg.File + " (`" + app.Name + " service install` does)"
-	case outcome == server.OutcomeRejected+rewrite.ReasonTokenUnavailable:
+	case outcome == server.OutcomeRejected+server.ReasonTokenUnavailable:
 		c.err = errors.New("no token")
 		c.detail = resp.GetAnnotations()[server.AnnotationError]
 		c.fix = "make sure `" + daemon.Command(cfg, p).Display() + "` prints a token on the host; the service picks it up without a restart"

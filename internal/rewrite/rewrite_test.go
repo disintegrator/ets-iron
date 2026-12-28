@@ -2,7 +2,6 @@ package rewrite
 
 import (
 	"encoding/base64"
-	"errors"
 	"reflect"
 	"testing"
 )
@@ -18,14 +17,33 @@ func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) 
 
 func newRewriter(t *testing.T, schemes []Scheme, allowForeign bool) *Rewriter {
 	t.Helper()
-	r, err := New(placeholder, schemes, allowForeign)
+	r, err := New(placeholder, []string{Authorization}, schemes, allowForeign)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return r
 }
 
-func staticToken() (string, error) { return realToken, nil }
+type outcome string
+
+const (
+	Passthrough outcome = "passthrough"
+	Injected    outcome = "injected"
+	Rejected    outcome = "rejected"
+)
+
+// rewrite does with one rewriter what the server does with all of a host's.
+func rewrite(r *Rewriter, headers map[string][]string) (outcome, map[string][]string) {
+	rws := []*Rewriter{r}
+	used, foreign := Inspect(headers, rws)
+	switch {
+	case foreign != nil:
+		return Rejected, nil
+	case len(used) == 0:
+		return Passthrough, nil
+	}
+	return Injected, Swap(headers, rws, map[*Rewriter]string{r: realToken})
+}
 
 func TestRewrite(t *testing.T) {
 	tests := []struct {
@@ -33,7 +51,7 @@ func TestRewrite(t *testing.T) {
 		schemes      []Scheme
 		headers      map[string][]string
 		allowForeign bool
-		want         Outcome
+		want         outcome
 		wantHeaders  map[string][]string
 	}{
 		{
@@ -206,53 +224,84 @@ func TestRewrite(t *testing.T) {
 			r := newRewriter(t, schemes, tt.allowForeign)
 			original := clone(tt.headers)
 
-			got := r.Rewrite(tt.headers, staticToken)
-
-			if got.Outcome != tt.want {
-				t.Fatalf("outcome = %v, want %v (reason %q)", got.Outcome, tt.want, got.Reason)
+			got, headers := rewrite(r, tt.headers)
+			if got != tt.want {
+				t.Fatalf("outcome = %v, want %v", got, tt.want)
 			}
-			if !reflect.DeepEqual(got.Headers, tt.wantHeaders) {
-				t.Errorf("headers = %v, want %v", got.Headers, tt.wantHeaders)
+			if !reflect.DeepEqual(headers, tt.wantHeaders) {
+				t.Errorf("headers = %v, want %v", headers, tt.wantHeaders)
 			}
 			if !reflect.DeepEqual(tt.headers, original) {
 				t.Errorf("input headers were mutated: %v", tt.headers)
-			}
-			if tt.want == Rejected && got.Reason != ReasonForeignCredential {
-				t.Errorf("reason = %q", got.Reason)
 			}
 		})
 	}
 }
 
-func TestRewriteTokenLookup(t *testing.T) {
-	r := newRewriter(t, allSchemes, false)
-	calls := 0
-	failing := func() (string, error) { calls++; return "", errors.New("boom") }
-
-	// The token is not looked up unless the placeholder is present.
-	for _, h := range []map[string][]string{
-		nil,
-		{"Accept": {"*/*"}},
-		{"Authorization": {"token ghp_abcdef"}},
+func TestOtherHeaders(t *testing.T) {
+	r, err := New("ph", []string{"x-api-key"}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tt := range map[string]struct {
+		headers map[string][]string
+		want    outcome
+		swapped map[string][]string
+	}{
+		"the whole value is swapped": {map[string][]string{"X-Api-Key": {"ph"}, "A": {"b"}}, Injected, map[string][]string{"X-Api-Key": {realToken}, "A": {"b"}}},
+		"a real key is foreign":      {map[string][]string{"X-Api-Key": {"sk-real"}}, Rejected, nil},
+		"schemes do not apply":       {map[string][]string{"X-Api-Key": {"Bearer ph"}}, Rejected, nil},
+		// Authorization is guarded although the provider does not use it.
+		"placeholder in Authorization":     {map[string][]string{"Authorization": {"Bearer ph"}}, Rejected, nil},
+		"real credential in Authorization": {map[string][]string{"X-Api-Key": {"ph"}, "Authorization": {"Bearer real"}}, Rejected, nil},
+		"headers nobody guards":            {map[string][]string{"X-Other": {"ph"}}, Passthrough, nil},
 	} {
-		r.Rewrite(h, failing)
+		t.Run(name, func(t *testing.T) {
+			got, headers := rewrite(r, tt.headers)
+			if got != tt.want || !reflect.DeepEqual(headers, tt.swapped) {
+				t.Errorf("got %v %v, want %v %v", got, headers, tt.want, tt.swapped)
+			}
+		})
 	}
-	if calls != 0 {
-		t.Fatalf("token looked up %d times without need", calls)
+	if !r.Uses(map[string][]string{"x-api-key": {realToken}}, realToken) {
+		t.Error("Uses does not see the token in x-api-key")
+	}
+}
+
+func TestSeveralRewriters(t *testing.T) {
+	mk := func(ph, header string, allowForeign bool) *Rewriter {
+		r, err := New(ph, []string{header}, []Scheme{Bearer}, allowForeign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	first, second := mk("same", Authorization, false), mk("same", Authorization, false)
+	other, key := mk("other", Authorization, false), mk("key", "x-api-key", false)
+	all := []*Rewriter{first, second, other, key}
+
+	used, foreign := Inspect(map[string][]string{"Authorization": {"Bearer same"}}, all)
+	if foreign != nil || len(used) != 1 || used[0] != first {
+		t.Errorf("shared placeholder: used %v, foreign %v; want the first", used, foreign)
 	}
 
-	got := r.Rewrite(map[string][]string{"Authorization": {"token " + placeholder}}, failing)
-	if got.Outcome != Unavailable || got.Reason != ReasonTokenUnavailable || got.Err == nil || got.Headers != nil {
-		t.Fatalf("got %+v, want Unavailable", got)
+	// Two providers in one request, each with its own token.
+	h := map[string][]string{"Authorization": {"Bearer other"}, "X-Api-Key": {"key"}}
+	if used, foreign = Inspect(h, all); foreign != nil || len(used) != 2 {
+		t.Fatalf("two placeholders: used %v, foreign %v", used, foreign)
 	}
-	if calls != 1 {
-		t.Fatalf("token looked up %d times, want 1", calls)
+	got := Swap(h, all, map[*Rewriter]string{other: "T1", key: "T2"})
+	if want := map[string][]string{"Authorization": {"Bearer T1"}, "X-Api-Key": {"T2"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Swap = %v", got)
 	}
 
-	got = r.Rewrite(map[string][]string{"Authorization": {"token " + placeholder}},
-		func() (string, error) { return "", nil })
-	if got.Outcome != Unavailable {
-		t.Fatalf("empty token: got %+v, want Unavailable", got)
+	// One provider that tolerates foreign credentials does not speak for another.
+	real := map[string][]string{"Authorization": {"Bearer real"}}
+	if _, foreign = Inspect(real, []*Rewriter{mk("a", Authorization, true), other}); foreign != other {
+		t.Errorf("foreign = %v", foreign)
+	}
+	if _, foreign = Inspect(real, []*Rewriter{mk("a", Authorization, true)}); foreign != nil {
+		t.Errorf("foreign = %v, want it tolerated", foreign)
 	}
 }
 
@@ -296,7 +345,7 @@ func TestNewValidation(t *testing.T) {
 		{"unknown scheme", "p", []Scheme{"digest"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := New(tt.placeholder, tt.schemes, false); err == nil {
+			if _, err := New(tt.placeholder, []string{Authorization}, tt.schemes, false); err == nil {
 				t.Error("expected an error")
 			}
 		})
@@ -323,4 +372,17 @@ func clone(h map[string][]string) map[string][]string {
 		out[k] = append([]string(nil), v...)
 	}
 	return out
+}
+
+func TestValidateHeader(t *testing.T) {
+	for _, ok := range []string{"Authorization", "x-api-key", "PRIVATE-TOKEN"} {
+		if err := ValidateHeader(ok); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, bad := range []string{"", "x key", "x:key", "Host", "proxy-authorization", "Cookie"} {
+		if ValidateHeader(bad) == nil {
+			t.Errorf("ValidateHeader(%q) accepted", bad)
+		}
+	}
 }

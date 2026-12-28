@@ -3,16 +3,20 @@
 //
 // For each request it:
 //
-//  1. answers the request itself when it is for a provider's stub endpoint
+//  1. works out who is calling, from the address iron-proxy saw, and so which
+//     providers the request may use;
+//  2. answers the request itself when it is for a provider's stub endpoint
 //     (an OAuth token endpoint), with that provider's placeholder as the
 //     access token;
-//  2. otherwise picks the provider whose hosts match the request's host, if
-//     any, and swaps that provider's placeholder for its real token, but only
-//     on a request that reached iron-proxy over TLS: a real token never goes
-//     upstream in clear text, whatever iron-proxy's rules let through.
+//  3. otherwise swaps the placeholder of a provider that claims the request's
+//     host for its real token, if the caller's profile grants that provider
+//     for this request, and only on a request that reached iron-proxy over
+//     TLS: a real token never goes upstream in clear text, whatever
+//     iron-proxy's rules let through.
 //
-// Stubs come first because a token endpoint such as oauth2.googleapis.com
-// usually also matches the provider's hosts (*.googleapis.com).
+// Stubs come before the swap because a token endpoint such as
+// oauth2.googleapis.com usually also matches the provider's hosts
+// (*.googleapis.com).
 package server
 
 import (
@@ -23,9 +27,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync/atomic"
+
+	"google.golang.org/grpc/metadata"
 
 	transformv1 "github.com/disintegrator/ets-iron/gen/transform/v1"
+	"github.com/disintegrator/ets-iron/internal/access"
 	"github.com/disintegrator/ets-iron/internal/hostmatch"
 	"github.com/disintegrator/ets-iron/internal/redact"
 	"github.com/disintegrator/ets-iron/internal/rewrite"
@@ -38,6 +47,10 @@ const (
 	AnnotationOutcome = "outcome"
 	// AnnotationProvider names the provider the request was matched to.
 	AnnotationProvider = "provider"
+	// AnnotationCaller and AnnotationProfile say who made the request, when
+	// the config has profiles.
+	AnnotationCaller  = "caller"
+	AnnotationProfile = "profile"
 	// AnnotationError explains a token-unavailable rejection. It is redacted
 	// and only ever reaches iron-proxy, never the client.
 	AnnotationError = "error"
@@ -48,16 +61,28 @@ const (
 	OutcomeInjected    = "injected"
 	OutcomePassthrough = "passthrough"
 	OutcomeStubbed     = "stubbed"
-	OutcomeRejected    = "rejected:" // followed by the rewrite reason
+	OutcomeRejected    = "rejected:" // followed by one of the reasons below
 )
 
-// ReasonPlaintext follows OutcomeRejected when a request carrying a
-// placeholder did not reach iron-proxy over TLS.
-const ReasonPlaintext = "plaintext"
+// Reasons that follow OutcomeRejected.
+const (
+	// ReasonForeignCredential: the request authenticates with something that
+	// is not a placeholder.
+	ReasonForeignCredential = "foreign-credential"
+	// ReasonNotGranted: the caller's profile does not let this request use
+	// the provider.
+	ReasonNotGranted = "not-granted"
+	// ReasonPlaintext: the request carries a placeholder but did not reach
+	// iron-proxy over TLS.
+	ReasonPlaintext = "plaintext"
+	// ReasonTokenUnavailable: there is no usable token.
+	ReasonTokenUnavailable = "token-unavailable"
+)
 
-// errPlaintext stands in for the token on a request that did not arrive over
-// TLS, so that Rewrite never asks the token source for it.
-var errPlaintext = errors.New("request did not arrive over TLS")
+// ProfileMetadata is a gRPC metadata key with which `status` asks to be
+// treated as a caller with the named profile. It gives nothing away: whoever
+// can call the service can already claim any caller's address.
+const ProfileMetadata = "ets-iron-profile"
 
 // TokenSource provides a provider's real token.
 type TokenSource interface {
@@ -95,78 +120,121 @@ type StubToken struct {
 	TokenType   string `json:"token_type"`
 }
 
+// Policy is everything the server decides with. It is replaced as a whole.
+type Policy struct {
+	Providers []*Provider
+	Access    *access.Policy
+}
+
 // Server swaps placeholders for real tokens on matching requests.
 type Server struct {
 	transformv1.UnimplementedTransformServiceServer
 
-	providers []*Provider
+	policy    atomic.Pointer[Policy]
 	expiresIn int
 	log       *slog.Logger
 }
 
-// New builds a Server. The providers' hosts must not overlap; config
-// validation ensures they do not. expiresIn is the lifetime stubbed token
+// New builds a Server. Config validation ensures that the providers a caller
+// may use can be told apart. expiresIn is the lifetime stubbed token
 // endpoints report.
-func New(providers []*Provider, expiresIn int, log *slog.Logger) *Server {
-	return &Server{providers: providers, expiresIn: expiresIn, log: log}
+func New(policy *Policy, expiresIn int, log *slog.Logger) *Server {
+	s := &Server{expiresIn: expiresIn, log: log}
+	s.policy.Store(policy)
+	return s
+}
+
+// SetPolicy replaces the policy for the requests that follow.
+func (s *Server) SetPolicy(p *Policy) { s.policy.Store(p) }
+
+// decision is one request being decided on.
+type decision struct {
+	*Server
+	policy  *Policy
+	subject access.Subject
+	req     *transformv1.HttpRequest
+	host    string
 }
 
 // TransformRequest implements transform.v1.TransformService.
 func (s *Server) TransformRequest(ctx context.Context, in *transformv1.TransformRequestRequest) (*transformv1.TransformRequestResponse, error) {
-	req := in.GetRequest()
-	host, ok := hostmatch.Normalize(req.GetHost())
-	if !ok {
-		return passthrough(""), nil
+	c := &decision{Server: s, policy: s.policy.Load(), req: in.GetRequest()}
+	c.subject = c.policy.Access.Identify(c.req.GetRemoteAddr())
+	if v := metadata.ValueFromIncomingContext(ctx, ProfileMetadata); len(v) == 1 {
+		c.subject = c.policy.Access.As(v[0])
+	}
+	var ok bool
+	if c.host, ok = hostmatch.Normalize(c.req.GetHost()); !ok {
+		return c.passthrough(""), nil
+	}
+	if c.req.GetMethod() == http.MethodConnect {
+		// iron-proxy asks before it opens a tunnel. The requests inside it
+		// are what gets judged; this one is never forwarded.
+		return c.passthrough(""), nil
 	}
 
-	if p := s.stubFor(host, req); p != nil {
-		s.log.Debug("answered token endpoint with the placeholder", "provider", p.Name, "method", req.GetMethod(), "host", host)
-		return s.stub(p), nil
+	if resp := c.stub(); resp != nil {
+		return resp, nil
 	}
 
-	p := s.providerFor(host)
-	if p == nil {
-		return passthrough(""), nil
+	// The providers the caller may use come first, so that a placeholder
+	// shared by several providers means the caller's.
+	claimants, granted := c.claimants()
+	if len(claimants) == 0 {
+		return c.passthrough(""), nil
 	}
-	tls := overTLS(in.GetContext(), host)
-	res := p.Rewriter.Rewrite(fromProto(req.GetHeaders()), func() (string, error) {
-		if !tls {
-			return "", errPlaintext
+	rws := make([]*rewrite.Rewriter, len(claimants))
+	byRewriter := make(map[*rewrite.Rewriter]*Provider, len(claimants))
+	for i, p := range claimants {
+		rws[i] = p.Rewriter
+		byRewriter[p.Rewriter] = p
+	}
+	headers := fromProto(c.req.GetHeaders())
+	used, foreign := rewrite.Inspect(headers, rws)
+
+	if foreign != nil {
+		return c.rejectForeign(byRewriter[foreign]), nil
+	}
+	if len(used) == 0 {
+		return c.passthrough(claimants[0].Name), nil
+	}
+
+	for _, rw := range used {
+		p := byRewriter[rw]
+		if !slices.Contains(granted, p) {
+			return c.rejectNotGranted(p), nil
 		}
-		return p.Tokens.Token(ctx)
-	})
-
-	switch res.Outcome {
-	case rewrite.Injected:
-		s.log.Debug("injected token", "provider", p.Name, "method", req.GetMethod(), "host", host)
-		return &transformv1.TransformRequestResponse{
-			Action: transformv1.TransformAction_TRANSFORM_ACTION_CONTINUE,
-			// Only headers are set: iron-proxy leaves the method, URL, host
-			// and body alone when they are empty here.
-			ModifiedRequest: &transformv1.HttpRequest{Headers: toProto(res.Headers)},
-			Annotations:     annotations(OutcomeInjected, p.Name),
-		}, nil
-
-	case rewrite.Rejected:
-		s.log.Warn("rejected request with a foreign credential", "provider", p.Name, "method", req.GetMethod(), "host", host, "remote", req.GetRemoteAddr())
-		return reject(http.StatusForbidden, p.Name, res.Reason,
-			"Requests to "+host+" through this proxy must authenticate with the placeholder for provider \""+p.Name+"\", not a real credential.", ""), nil
-
-	case rewrite.Unavailable:
-		if errors.Is(res.Err, errPlaintext) {
-			s.log.Warn("refused to put a token on a request that did not arrive over TLS", "provider", p.Name, "method", req.GetMethod(), "host", host,
-				"sni", in.GetContext().GetSni(), "remote", req.GetRemoteAddr())
-			return reject(http.StatusForbidden, p.Name, ReasonPlaintext,
-				"Refusing to send the real token for provider \""+p.Name+"\" to "+host+" over plain HTTP: use https://.", ""), nil
+		if grant, _ := c.subject.Grant(p.Name); !grant.Allows(c.accessRequest(headers)) {
+			return c.rejectNotGranted(p), nil
 		}
-		msg := redact.Truncate(redact.Text(res.Err.Error()), 1024)
-		s.log.Warn("no token available", "provider", p.Name, "host", host, "error", msg)
-		return reject(http.StatusServiceUnavailable, p.Name, res.Reason,
-			"The token service on the host has no valid token for provider \""+p.Name+"\". "+p.FixHint, msg), nil
-
-	default:
-		return passthrough(p.Name), nil
 	}
+	if !overTLS(in.GetContext(), c.host) {
+		return c.rejectPlaintext(byRewriter[used[0]], in.GetContext().GetSni()), nil
+	}
+
+	tokens := make(map[*rewrite.Rewriter]string, len(used))
+	names := make([]string, len(used))
+	for i, rw := range used {
+		p := byRewriter[rw]
+		names[i] = p.Name
+		tok, err := p.Tokens.Token(ctx)
+		if err == nil && tok == "" {
+			err = errors.New("empty token")
+		}
+		if err != nil {
+			return c.rejectUnavailable(p, err), nil
+		}
+		tokens[rw] = tok
+	}
+	provider := strings.Join(names, ",")
+	s.log.Debug("injected token", c.attrs(provider)...)
+	return &transformv1.TransformRequestResponse{
+		Action: transformv1.TransformAction_TRANSFORM_ACTION_CONTINUE,
+		// Only headers are set: iron-proxy leaves the method, URL, host
+		// and body alone when they are empty here.
+		ModifiedRequest: &transformv1.HttpRequest{Headers: toProto(rewrite.Swap(headers, rws, tokens))},
+		Annotations:     c.annotations(OutcomeInjected, provider),
+	}, nil
 }
 
 // TransformResponse implements transform.v1.TransformService. Responses are
@@ -175,8 +243,12 @@ func (s *Server) TransformRequest(ctx context.Context, in *transformv1.Transform
 func (s *Server) TransformResponse(_ context.Context, in *transformv1.TransformResponseRequest) (*transformv1.TransformResponseResponse, error) {
 	if in.GetResponse().GetStatusCode() == http.StatusUnauthorized {
 		if host, ok := hostmatch.Normalize(in.GetRequest().GetHost()); ok {
-			if p := s.providerFor(host); p != nil {
-				if tok, ok := p.Tokens.Cached(); ok && p.Rewriter.Uses(fromProto(in.GetRequest().GetHeaders()), tok) {
+			headers := fromProto(in.GetRequest().GetHeaders())
+			for _, p := range s.policy.Load().Providers {
+				if !p.claims(host) {
+					continue
+				}
+				if tok, ok := p.Tokens.Cached(); ok && p.Rewriter.Uses(headers, tok) {
 					p.Tokens.ReportRejected(tok)
 				}
 			}
@@ -185,6 +257,40 @@ func (s *Server) TransformResponse(_ context.Context, in *transformv1.TransformR
 	return &transformv1.TransformResponseResponse{
 		Action: transformv1.TransformAction_TRANSFORM_ACTION_CONTINUE,
 	}, nil
+}
+
+func (p *Provider) claims(host string) bool {
+	return slices.ContainsFunc(p.Hosts, func(h hostmatch.Pattern) bool { return h.Match(host) })
+}
+
+// claimants returns the providers that claim the request's host, those the
+// caller may use first, and those alone.
+func (c *decision) claimants() (all, granted []*Provider) {
+	var rest []*Provider
+	for _, p := range c.policy.Providers {
+		if !p.claims(c.host) {
+			continue
+		}
+		if _, ok := c.subject.Grant(p.Name); ok {
+			granted = append(granted, p)
+		} else {
+			rest = append(rest, p)
+		}
+	}
+	return slices.Concat(granted, rest), granted
+}
+
+// overrideHeaders ask an upstream to treat a request as having another method.
+var overrideHeaders = []string{"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"}
+
+func (c *decision) accessRequest(headers map[string][]string) access.Request {
+	r := access.Request{Method: c.req.GetMethod(), URL: c.req.GetUrl()}
+	for k, vs := range headers {
+		if slices.ContainsFunc(overrideHeaders, func(h string) bool { return strings.EqualFold(h, k) }) {
+			r.Overrides = append(r.Overrides, vs...)
+		}
+	}
+	return r
 }
 
 // overTLS reports whether iron-proxy received the request over TLS for host.
@@ -197,42 +303,44 @@ func overTLS(c *transformv1.TransformContext, host string) bool {
 	return ok && sni == host
 }
 
-func (s *Server) providerFor(host string) *Provider {
-	for _, p := range s.providers {
-		for _, h := range p.Hosts {
-			if h.Match(host) {
-				return p
-			}
-		}
-	}
-	return nil
-}
-
-// stubFor returns the provider whose stub endpoint req is for. As in
-// iron-proxy's gcp_auth, a JWT-bearer exchange for an ID token is not
+// stub answers a request for a provider's stub endpoint, or returns nil when
+// it is not one. A caller that may not use the provider is refused, so that
+// whatever it was going to exchange does not go upstream either.
+//
+// As in iron-proxy's gcp_auth, a JWT-bearer exchange for an ID token is not
 // stubbed: the placeholder is an access token, and the client needs a real
 // ID token. That check needs the body, which iron-proxy sends only with
 // send_request_body; without it every request to the endpoint is stubbed.
-func (s *Server) stubFor(host string, req *transformv1.HttpRequest) *Provider {
-	u, err := url.Parse(req.GetUrl())
+func (c *decision) stub() *transformv1.TransformRequestResponse {
+	u, err := url.Parse(c.req.GetUrl())
 	if err != nil {
 		return nil
 	}
-	for _, p := range s.providers {
-		for _, st := range p.Stubs {
-			if st.Host.Match(host) && hostmatch.MatchPath(st.Path, u.Path) {
-				if isIDTokenRequest(req.GetBody()) {
-					return nil
-				}
-				return p
-			}
+	var denied *Provider
+	for _, p := range c.policy.Providers {
+		if !slices.ContainsFunc(p.Stubs, func(st Stub) bool {
+			return st.Host.Match(c.host) && hostmatch.MatchPath(st.Path, u.Path)
+		}) {
+			continue
 		}
+		if isIDTokenRequest(c.req.GetBody()) {
+			return nil
+		}
+		if _, ok := c.subject.Grant(p.Name); !ok {
+			denied = p
+			continue
+		}
+		c.log.Debug("answered token endpoint with the placeholder", c.attrs(p.Name)...)
+		return c.stubResponse(p)
+	}
+	if denied != nil {
+		return c.rejectNotGranted(denied)
 	}
 	return nil
 }
 
-func (s *Server) stub(p *Provider) *transformv1.TransformRequestResponse {
-	body, _ := json.Marshal(StubToken{AccessToken: p.Rewriter.Placeholder(), ExpiresIn: s.expiresIn, TokenType: "Bearer"})
+func (c *decision) stubResponse(p *Provider) *transformv1.TransformRequestResponse {
+	body, _ := json.Marshal(StubToken{AccessToken: p.Rewriter.Placeholder(), ExpiresIn: c.expiresIn, TokenType: "Bearer"})
 	return &transformv1.TransformRequestResponse{
 		// REJECT is how a transform answers a request itself: iron-proxy
 		// sends this response, status included, to the client, and the
@@ -246,8 +354,48 @@ func (s *Server) stub(p *Provider) *transformv1.TransformRequestResponse {
 			},
 			Body: body,
 		},
-		Annotations: annotations(OutcomeStubbed, p.Name),
+		Annotations: c.annotations(OutcomeStubbed, p.Name),
 	}
+}
+
+func (c *decision) rejectForeign(p *Provider) *transformv1.TransformRequestResponse {
+	c.log.Warn("rejected request with a foreign credential", c.attrs(p.Name)...)
+	return c.reject(http.StatusForbidden, p.Name, ReasonForeignCredential,
+		"Requests to "+c.host+" through this proxy must authenticate with the placeholder for provider \""+p.Name+"\", not a real credential.", "")
+}
+
+func (c *decision) rejectNotGranted(p *Provider) *transformv1.TransformRequestResponse {
+	c.log.Warn("rejected request the caller's profile does not cover", c.attrs(p.Name)...)
+	msg := "This machine has no profile that lets it use provider \"" + p.Name + "\"."
+	if c.subject.Profile != nil {
+		msg = "Profile \"" + c.subject.Profile.Name + "\" does not let this request (" + c.req.GetMethod() + " on " + c.host + ") use provider \"" + p.Name + "\"."
+	}
+	return c.reject(http.StatusForbidden, p.Name, ReasonNotGranted, msg+" This is a policy on the host, not a problem with the credential.", "")
+}
+
+func (c *decision) rejectPlaintext(p *Provider, sni string) *transformv1.TransformRequestResponse {
+	c.log.Warn("refused to put a token on a request that did not arrive over TLS", append(c.attrs(p.Name), "sni", sni)...)
+	return c.reject(http.StatusForbidden, p.Name, ReasonPlaintext,
+		"Refusing to send the real token for provider \""+p.Name+"\" to "+c.host+" over plain HTTP: use https://.", "")
+}
+
+func (c *decision) rejectUnavailable(p *Provider, err error) *transformv1.TransformRequestResponse {
+	msg := redact.Truncate(redact.Text(err.Error()), 1024)
+	c.log.Warn("no token available", append(c.attrs(p.Name), "error", msg)...)
+	return c.reject(http.StatusServiceUnavailable, p.Name, ReasonTokenUnavailable,
+		"The token service on the host has no valid token for provider \""+p.Name+"\". "+p.FixHint, msg)
+}
+
+// attrs describes the request for the log.
+func (c *decision) attrs(provider string) []any {
+	a := []any{"provider", provider, "method", c.req.GetMethod(), "host", c.host, "remote", c.req.GetRemoteAddr()}
+	if c.subject.Caller != "" {
+		a = append(a, "caller", c.subject.Caller)
+	}
+	if name := c.subject.ProfileName(); name != "" {
+		a = append(a, "profile", name)
+	}
+	return a
 }
 
 const jwtBearerGrant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -276,17 +424,21 @@ func isIDTokenRequest(body []byte) bool {
 	return json.Unmarshal(raw, &claims) == nil && claims.TargetAudience != ""
 }
 
-func passthrough(provider string) *transformv1.TransformRequestResponse {
+func (c *decision) passthrough(provider string) *transformv1.TransformRequestResponse {
 	return &transformv1.TransformRequestResponse{
 		Action:      transformv1.TransformAction_TRANSFORM_ACTION_CONTINUE,
-		Annotations: annotations(OutcomePassthrough, provider),
+		Annotations: c.annotations(OutcomePassthrough, provider),
 	}
 }
 
-func annotations(outcome, provider string) map[string]string {
+func (c *decision) annotations(outcome, provider string) map[string]string {
 	a := map[string]string{AnnotationOutcome: outcome}
-	if provider != "" {
-		a[AnnotationProvider] = provider
+	for k, v := range map[string]string{
+		AnnotationProvider: provider, AnnotationCaller: c.subject.Caller, AnnotationProfile: c.subject.ProfileName(),
+	} {
+		if v != "" {
+			a[k] = v
+		}
 	}
 	return a
 }
@@ -294,7 +446,7 @@ func annotations(outcome, provider string) map[string]string {
 // reject builds the response iron-proxy sends instead of forwarding the
 // request. The body carries the message both where GitHub clients look
 // ("message") and where Google clients look ("error.message").
-func reject(status int, provider, reason, message, detail string) *transformv1.TransformRequestResponse {
+func (c *decision) reject(status int, provider, reason, message, detail string) *transformv1.TransformRequestResponse {
 	body, _ := json.Marshal(map[string]any{
 		"message": message,
 		"reason":  reason,
@@ -304,7 +456,7 @@ func reject(status int, provider, reason, message, detail string) *transformv1.T
 			"status":  googleStatus(status),
 		},
 	})
-	a := annotations(OutcomeRejected+reason, provider)
+	a := c.annotations(OutcomeRejected+reason, provider)
 	if detail != "" {
 		a[AnnotationError] = detail
 	}

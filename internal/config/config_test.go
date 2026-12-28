@@ -10,87 +10,111 @@ import (
 	"testing"
 	"time"
 
+	"github.com/disintegrator/ets-iron/internal/access"
 	"github.com/disintegrator/ets-iron/internal/rewrite"
 )
 
-// contractExample is the config the dotfiles repositories write. Its field
-// names are a contract: this test must keep passing unchanged.
-const contractExample = `
-# optional top-level: listen, socket_mode, log_level
+// example is close to the README's: two GitHub accounts behind the same
+// placeholder, told apart by profile.
+const example = `
+let github = {
+	placeholder: "__secret_github_token"
+	hosts: ["api.github.com", "github.com", "uploads.github.com"]
+	schemes: ["bearer", "token", "basic"]
+}
 
-[[provider]]
-name        = "github"
-command     = ["gh", "auth", "token", "--hostname", "github.com"]
-unset_env   = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
-placeholder = "__secret_github_token"
-hosts       = ["api.github.com", "github.com", "uploads.github.com"]
-schemes     = ["bearer", "token", "basic"]
-refresh_interval = "2m"
-max_token_age    = "8h"
+providers: {
+	github_work: github & {
+		source: {
+			command: ["gh", "auth", "token", "--hostname", "github.com"]
+			unset_env: ["GH_TOKEN", "GITHUB_TOKEN"]
+		}
+		refresh_interval: "2m"
+		max_token_age:    "8h"
+	}
+	github_personal: github & {source: command: ["other-gh"]}
+	gcloud: {
+		placeholder: "__secret_gcloud_token"
+		hosts: ["*.googleapis.com"]
+		source: command: ["gcloud", "auth", "print-access-token"]
+		stubs: [{host: "oauth2.googleapis.com", path: "/token"}]
+	}
+}
 
-[[provider]]
-name        = "gcloud"
-command     = ["gcloud", "auth", "print-access-token"]
-unset_env   = ["CLOUDSDK_AUTH_ACCESS_TOKEN"]
-placeholder = "__secret_gcloud_token"
-hosts       = ["*.googleapis.com"]
-schemes     = ["bearer"]
+let base = {gcloud: {}}
 
-  [[provider.stub]]
-  host = "oauth2.googleapis.com"
-  path = "/token"
+profiles: {
+	personal: base & {github_personal: {}}
+	work: base & {
+		github_work: only: [
+			{methods: ["GET", "HEAD"], paths: ["/repos/acme/*"]},
+			{methods: ["POST"], paths: ["/repos/acme/*/pulls"]},
+		]
+	}
+	work_readonly: work & {gcloud: only: [{methods: ["GET"]}]}
+}
+
+callers: {
+	work_vm: {addresses: ["100.64.0.11", "fd7a::/64"], profile: "work"}
+	laptop: {addresses: ["100.64.0.12"], profile: "personal"}
+}
+default_profile: "work_readonly"
 `
 
 func parse(t *testing.T, doc string) *Config {
 	t.Helper()
-	cfg, err := Parse([]byte(doc), "/cfg/config.toml")
+	cfg, err := Parse([]byte(doc), "/cfg/config.cue")
 	if err != nil {
 		t.Fatal(err)
 	}
 	return cfg
 }
 
-func TestParseContractExample(t *testing.T) {
-	cfg := parse(t, contractExample)
-
-	if cfg.Listen != "" || cfg.SocketMode != 0o600 || cfg.LogLevel != slog.LevelInfo || cfg.File != "/cfg/config.toml" {
+func TestParseExample(t *testing.T) {
+	cfg := parse(t, example)
+	if cfg.Listen != "" || cfg.SocketMode != 0o600 || cfg.LogLevel != slog.LevelInfo || cfg.File != "/cfg/config.cue" {
 		t.Errorf("top level = %+v", cfg)
 	}
-	if len(cfg.Providers) != 2 {
+	if len(cfg.Providers) != 3 {
 		t.Fatalf("providers = %d", len(cfg.Providers))
 	}
-
 	gh := cfg.Providers[0]
-	if gh.Name != "github" || gh.Placeholder != "__secret_github_token" ||
-		!reflect.DeepEqual(gh.Command, []string{"gh", "auth", "token", "--hostname", "github.com"}) ||
-		!reflect.DeepEqual(gh.UnsetEnv, []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}) ||
+	if gh.Name != "github_work" || gh.Placeholder != "__secret_github_token" ||
+		!reflect.DeepEqual(gh.Source.Command, []string{"gh", "auth", "token", "--hostname", "github.com"}) ||
+		!reflect.DeepEqual(gh.Source.UnsetEnv, []string{"GH_TOKEN", "GITHUB_TOKEN"}) || gh.Source.Timeout != DefaultCommandTimeout ||
+		!reflect.DeepEqual(gh.Headers, []string{"Authorization"}) ||
 		!reflect.DeepEqual(gh.Schemes, []rewrite.Scheme{rewrite.Bearer, rewrite.Token, rewrite.Basic}) ||
-		gh.RefreshInterval != 2*time.Minute || gh.MaxTokenAge != 8*time.Hour || gh.CommandTimeout != DefaultCommandTimeout ||
-		gh.AllowForeignCredentials || len(gh.Stubs) != 0 {
-		t.Errorf("github = %+v", gh)
+		gh.RefreshInterval != 2*time.Minute || gh.MaxTokenAge != 8*time.Hour || gh.AllowForeignCredentials || len(gh.Stubs) != 0 {
+		t.Errorf("github_work = %+v", gh)
 	}
 	if got := hostStrings(gh); got != "api.github.com,github.com,uploads.github.com" {
-		t.Errorf("github hosts = %s", got)
+		t.Errorf("hosts = %s", got)
 	}
-
-	gc := cfg.Providers[1]
-	if gc.Name != "gcloud" || gc.Placeholder != "__secret_gcloud_token" ||
-		!reflect.DeepEqual(gc.UnsetEnv, []string{"CLOUDSDK_AUTH_ACCESS_TOKEN"}) ||
-		!reflect.DeepEqual(gc.Schemes, []rewrite.Scheme{rewrite.Bearer}) ||
-		gc.RefreshInterval != DefaultRefreshInterval || gc.MaxTokenAge != DefaultMaxTokenAge {
+	gc := cfg.Providers[2]
+	if gc.Name != "gcloud" || !reflect.DeepEqual(gc.Schemes, DefaultSchemes) || gc.RefreshInterval != DefaultRefreshInterval ||
+		len(gc.Stubs) != 1 || gc.Stubs[0].Host.String() != "oauth2.googleapis.com" || gc.Stubs[0].Path != "/token" {
 		t.Errorf("gcloud = %+v", gc)
 	}
-	if got := hostStrings(gc); got != "*.googleapis.com" {
-		t.Errorf("gcloud hosts = %s", got)
+
+	reads := access.Limit{Methods: []string{"GET", "HEAD"}, Paths: []string{"/repos/acme/*"}}
+	pulls := access.Limit{Methods: []string{"POST"}, Paths: []string{"/repos/acme/*/pulls"}}
+	for name, want := range map[string]map[string][]access.Limit{
+		"personal":      {"gcloud": nil, "github_personal": nil},
+		"work":          {"gcloud": nil, "github_work": {reads, pulls}},
+		"work_readonly": {"gcloud": {{Methods: []string{"GET"}}}, "github_work": {reads, pulls}},
+	} {
+		got := map[string][]access.Limit{}
+		for _, g := range cfg.Access.Profile(name).Grants {
+			got[g.Provider] = g.Only
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("profile %s = %v\nwant %v", name, got, want)
+		}
 	}
-	if len(gc.Stubs) != 1 || gc.Stubs[0].Host.String() != "oauth2.googleapis.com" || gc.Stubs[0].Path != "/token" {
-		t.Errorf("gcloud stubs = %+v", gc.Stubs)
-	}
-	if p, ok := cfg.Provider("gcloud"); !ok || p.Name != "gcloud" {
-		t.Error("Provider(gcloud)")
-	}
-	if _, ok := cfg.Provider("nope"); ok {
-		t.Error("Provider(nope)")
+	for remote, want := range map[string]string{"100.64.0.11:1": "work", "[fd7a::9]:1": "work", "100.64.0.12:1": "personal", "9.9.9.9:1": "work_readonly"} {
+		if got := cfg.Access.Identify(remote).ProfileName(); got != want {
+			t.Errorf("profile of %s = %q, want %q", remote, got, want)
+		}
 	}
 }
 
@@ -105,19 +129,21 @@ func hostStrings(p Provider) string {
 func TestParseOptionalSettings(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	cfg := parse(t, `
-listen      = "unix:///tmp/x/transform.sock"
-socket_mode = "0660"
-log_level   = "debug"
-path        = ["~/.local/share/mise/shims", "/opt/homebrew/bin"]
-
-[[provider]]
-name        = "minimal"
-command     = ["~/bin/print-token", "--flag"]
-placeholder = "p1"
-hosts       = ["API.Example.com."]
-env         = { CLOUDSDK_CONFIG = "/x", EMPTY = "" }
-command_timeout = "5s"
-allow_foreign_credentials = true
+listen:      "unix:///tmp/x/transform.sock"
+socket_mode: "0660"
+log_level:   "debug"
+path: ["~/.local/share/mise/shims", "/opt/homebrew/bin"]
+providers: minimal: {
+	placeholder: "p1"
+	hosts: ["API.Example.com."]
+	headers: ["x-api-key"]
+	source: {
+		command: ["~/bin/print-token", "--flag"]
+		set_env: {CLOUDSDK_CONFIG: "/x", EMPTY: ""}
+		timeout: "5s"
+	}
+	allow_foreign_credentials: true
+}
 `)
 	if cfg.Listen != "unix:///tmp/x/transform.sock" || cfg.SocketMode != 0o660 || cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("top level = %+v", cfg)
@@ -126,118 +152,142 @@ allow_foreign_credentials = true
 		t.Errorf("path = %v", cfg.Path)
 	}
 	p := cfg.Providers[0]
-	if p.Command[0] != filepath.Join(home, "bin/print-token") || p.Command[1] != "--flag" {
-		t.Errorf("command = %v", p.Command)
+	if p.Source.Command[0] != filepath.Join(home, "bin/print-token") || p.Source.Command[1] != "--flag" ||
+		p.Source.Timeout != 5*time.Second || !reflect.DeepEqual(p.Source.SetEnv, map[string]string{"CLOUDSDK_CONFIG": "/x", "EMPTY": ""}) {
+		t.Errorf("source = %+v", p.Source)
 	}
-	if !reflect.DeepEqual(p.Schemes, DefaultSchemes) {
-		t.Errorf("default schemes = %v", p.Schemes)
-	}
-	if hostStrings(p) != "api.example.com" || p.CommandTimeout != 5*time.Second || !p.AllowForeignCredentials {
+	if hostStrings(p) != "api.example.com" || !p.AllowForeignCredentials || len(p.Schemes) != 0 || !reflect.DeepEqual(p.Headers, []string{"x-api-key"}) {
 		t.Errorf("provider = %+v", p)
 	}
-	if !reflect.DeepEqual(p.Env, map[string]string{"CLOUDSDK_CONFIG": "/x", "EMPTY": ""}) {
-		t.Errorf("env = %v", p.Env)
+	if !cfg.Access.Open() {
+		t.Error("a config without profiles is open")
 	}
 }
 
 func TestSocketModeForms(t *testing.T) {
-	for doc, want := range map[string]fs.FileMode{
-		`socket_mode = "0600"`:  0o600,
-		`socket_mode = "660"`:   0o660,
-		`socket_mode = "0o640"`: 0o640,
-		`socket_mode = 0o660`:   0o660,
-	} {
-		cfg := parse(t, doc+"\n"+minimalProvider)
-		if cfg.SocketMode != want {
-			t.Errorf("%s: mode = %o, want %o", doc, cfg.SocketMode, want)
+	for in, want := range map[string]fs.FileMode{"0600": 0o600, "660": 0o660, "0o640": 0o640} {
+		if cfg := parse(t, `socket_mode: "`+in+"\"\n"+minimal); cfg.SocketMode != want {
+			t.Errorf("%s: mode = %o, want %o", in, cfg.SocketMode, want)
 		}
 	}
 }
 
-const minimalProvider = `
-[[provider]]
-name = "p"
-command = ["tok"]
-placeholder = "ph"
-hosts = ["example.com"]
+const minimal = `
+providers: p: {
+	placeholder: "ph"
+	hosts: ["example.com"]
+	source: command: ["tok"]
+}
 `
 
+// with adds fields to the minimal provider.
+func with(fields string) string { return minimal + "providers: p: {" + fields + "}\n" }
+
+// replaced changes the minimal provider.
+func replaced(old, new string) string { return strings.Replace(minimal, old, new, 1) }
+
 func TestParseErrors(t *testing.T) {
+	second := strings.Replace(minimal, "providers: p:", "providers: q:", 1)
+	const stub = `stubs: [{host: "oauth2.example.com", path: "/token"}]`
 	tests := []struct {
 		name string
 		doc  string
 		want string
 	}{
-		{"syntax", "listen = ", "config.toml"},
-		{"no providers", `log_level = "info"`, "no providers"},
-		{"unknown top-level key", "lisen = \"x\"\n" + minimalProvider, `unknown keys: lisen`},
-		{"unknown provider key", strings.Replace(minimalProvider, `name = "p"`, "name = \"p\"\nunsetenv = []", 1), "unknown keys: provider.unsetenv"},
-		{"unknown stub key", minimalProvider + "[[provider.stub]]\nhost = \"a.example\"\npath = \"/t\"\nmethod = \"POST\"\n", "provider.stub.method"},
-		{"bad log level", "log_level = \"loud\"\n" + minimalProvider, `log_level "loud"`},
-		{"socket mode for others", "socket_mode = \"0666\"\n" + minimalProvider, "must not grant access to other users"},
-		{"socket mode not octal", "socket_mode = \"rw\"\n" + minimalProvider, "not an octal file mode"},
-		{"socket mode too big", "socket_mode = \"7777\"\n" + minimalProvider, "not a permission mode"},
-		{"relative path entry", "path = [\"bin\"]\n" + minimalProvider, `path: "bin" must be an absolute path`},
-		{"relative tls file", "tls_cert = \"c.pem\"\n" + minimalProvider, "tls_cert"},
-		{"missing name", `
-[[provider]]
-command = ["x"]
-placeholder = "p"
-hosts = ["example.com"]`, "provider #1: name is required"},
-		{"bad name", strings.Replace(minimalProvider, `"p"`, `"has space"`, 1), `name "has space"`},
-		{"missing command", strings.Replace(minimalProvider, `command = ["tok"]`, "", 1), "command is required"},
-		{"empty command", strings.Replace(minimalProvider, `["tok"]`, `[""]`, 1), "command is required"},
-		{"relative command path", strings.Replace(minimalProvider, `["tok"]`, `["bin/tok"]`, 1), "command[0]"},
-		{"missing placeholder", strings.Replace(minimalProvider, `placeholder = "ph"`, "", 1), "placeholder must not be empty"},
-		{"placeholder with colon", strings.Replace(minimalProvider, `"ph"`, `"a:b"`, 1), "placeholder must not contain"},
-		{"missing hosts", strings.Replace(minimalProvider, `hosts = ["example.com"]`, "", 1), "hosts is required"},
-		{"bare star host", strings.Replace(minimalProvider, `["example.com"]`, `["*"]`, 1), `host "*"`},
-		{"tld wildcard", strings.Replace(minimalProvider, `["example.com"]`, `["*.com"]`, 1), "at least two labels"},
-		{"host with port", strings.Replace(minimalProvider, `["example.com"]`, `["example.com:443"]`, 1), "without a port"},
-		{"unknown scheme", minimalProvider + `schemes = ["digest"]`, `unknown scheme "digest"`},
-		{"duration as integer", minimalProvider + `refresh_interval = 120`, `write it as a string`},
-		{"bad duration", minimalProvider + `refresh_interval = "two minutes"`, `not a duration`},
-		{"tiny interval", minimalProvider + `refresh_interval = "10ms"`, "too short"},
-		{"max age below interval", minimalProvider + "refresh_interval = \"1h\"\nmax_token_age = \"30m\"", "must be longer than refresh_interval"},
-		{"zero timeout", minimalProvider + `command_timeout = "0s"`, "command_timeout must be positive"},
-		{"PATH in env", minimalProvider + `env = { PATH = "/x" }`, "top-level path setting"},
-		{"env also unset", minimalProvider + "unset_env = [\"A\"]\nenv = { A = \"1\" }", "A is also in unset_env"},
-		{"bad unset_env", minimalProvider + `unset_env = ["A=B"]`, "not an environment variable name"},
-		{"stub without slash", minimalProvider + "[[provider.stub]]\nhost = \"oauth2.example.com\"\npath = \"token\"\n", "must start with /"},
-		{"stub bad host", minimalProvider + "[[provider.stub]]\nhost = \"*\"\npath = \"/token\"\n", "stub #1"},
-		{"duplicate names", minimalProvider + strings.Replace(strings.Replace(minimalProvider, `"ph"`, `"ph2"`, 1), `"example.com"`, `"other.example"`, 1), "the name is used by another provider"},
-		{"shared placeholder", minimalProvider + strings.Replace(strings.Replace(minimalProvider, `"p"`, `"q"`, 1), `"example.com"`, `"other.example"`, 1), `the placeholder is also used by provider "p"`},
-		{"same host in two providers", minimalProvider + strings.Replace(strings.Replace(minimalProvider, `"p"`, `"q"`, 1), `"ph"`, `"ph2"`, 1), `providers "p" and "q" both claim hosts matching example.com and example.com`},
-		{"wildcard overlaps exact host", strings.Replace(minimalProvider, `["example.com"]`, `["*.googleapis.com"]`, 1) +
-			strings.Replace(strings.Replace(strings.Replace(minimalProvider, `"p"`, `"q"`, 1), `"ph"`, `"ph2"`, 1), `["example.com"]`, `["storage.googleapis.com"]`, 1),
-			"both claim hosts matching *.googleapis.com and storage.googleapis.com"},
-		{"duplicate stub", minimalProvider + "[[provider.stub]]\nhost = \"oauth2.example.com\"\npath = \"/token\"\n" +
-			strings.Replace(strings.Replace(strings.Replace(minimalProvider, `"p"`, `"q"`, 1), `"ph"`, `"ph2"`, 1), `"example.com"`, `"other.example"`, 1) +
-			"[[provider.stub]]\nhost = \"oauth2.example.com\"\npath = \"/token\"\n", "stub oauth2.example.com/token is also declared by provider \"p\""},
+		{"syntax", "listen: ", "config.cue"},
+		{"no providers", `log_level: "info"`, "no providers"},
+		{"unknown top-level key", "lisen: \"x\"\n" + minimal, "line 1: lisen: field not allowed"},
+		{"unknown provider key", with(`unsetenv: []`), "providers.p.unsetenv: field not allowed"},
+		{"unknown stub key", with(`stubs: [{host: "a.example", path: "/t", method: "POST"}]`), "method: field not allowed"},
+		{"import", "import \"example.com/x\"\nlisten: x.y\n" + minimal, "example.com/x"},
+		{"wrong type", with(`refresh_interval: 120`), "providers.p.refresh_interval: conflicting values"},
+		{"not concrete", with(`refresh_interval: string`), "providers.p.refresh_interval"},
+		{"bad log level", "log_level: \"loud\"\n" + minimal, `log_level "loud"`},
+		{"socket mode for others", "socket_mode: \"0666\"\n" + minimal, "must not grant access to other users"},
+		{"socket mode not octal", "socket_mode: \"rw\"\n" + minimal, "not an octal file mode"},
+		{"socket mode too big", "socket_mode: \"7770\"\n" + minimal, "not a permission mode"},
+		{"relative path entry", "path: [\"bin\"]\n" + minimal, `path: "bin" must be an absolute path`},
+		{"relative tls file", "tls_cert: \"c.pem\"\n" + minimal, "tls_cert"},
+		{"bad name", replaced("p:", `"has space":`), `name "has space"`},
+		{"missing source", replaced(`source: command: ["tok"]`, ""), "providers.p.source: field is required but not present"},
+		{"empty source", replaced(`command: ["tok"]`, "{}"), "command is required"},
+		{"empty command", replaced(`["tok"]`, `[""]`), "command is required"},
+		{"relative command path", replaced(`["tok"]`, `["bin/tok"]`), "command[0]"},
+		{"missing placeholder", replaced(`placeholder: "ph"`, ""), "providers.p.placeholder: field is required"},
+		{"placeholder with colon", replaced(`"ph"`, `"a:b"`), "placeholder must not contain"},
+		{"no hosts", replaced(`["example.com"]`, `[]`), "hosts must not be empty"},
+		{"bare star host", replaced(`["example.com"]`, `["*"]`), `host "*"`},
+		{"tld wildcard", replaced(`["example.com"]`, `["*.com"]`), "at least two labels"},
+		{"host with port", replaced(`["example.com"]`, `["example.com:443"]`), "without a port"},
+		{"unknown scheme", with(`schemes: ["digest"]`), `unknown scheme "digest"`},
+		{"bad header", with(`headers: ["x key"]`), "not a header name"},
+		{"reserved header", with(`headers: ["cookie"]`), "Cookie header"},
+		{"schemes without Authorization", with(`headers: ["x-api-key"], schemes: ["bearer"]`), "schemes apply to the Authorization header"},
+		{"bad duration", with(`refresh_interval: "two minutes"`), `not a duration`},
+		{"tiny interval", with(`refresh_interval: "10ms"`), "too short"},
+		{"max age below interval", with(`refresh_interval: "1h", max_token_age: "30m"`), "must be longer than refresh_interval"},
+		{"zero timeout", with(`source: timeout: "0s"`), "timeout must be positive"},
+		{"PATH in set_env", with(`source: set_env: PATH: "/x"`), "top-level path setting"},
+		{"set_env also unset", with(`source: {unset_env: ["A"], set_env: A: "1"}`), "A is also in unset_env"},
+		{"bad unset_env", with(`source: unset_env: ["A=B"]`), "not an environment variable name"},
+		{"stub without slash", with(`stubs: [{host: "oauth2.example.com", path: "token"}]`), "must start with /"},
+		{"stub bad host", with(`stubs: [{host: "*", path: "/token"}]`), "stubs[0]"},
+
+		// Without profiles, every provider is within every caller's reach.
+		{"shared placeholder and host", minimal + second, `providers "p" and "q" share a placeholder and both claim hosts matching example.com`},
+		{"shared placeholder, wildcard", replaced(`"example.com"`, `"*.example.com"`) + second, `matching *.example.com and example.com`},
+		{"shared stub", with(stub) + strings.Replace(second, `"ph"`, `"ph2"`, 1) + "providers: q: " + stub, "both stub oauth2.example.com/token"},
+
+		{"profile with an unknown provider", minimal + `profiles: a: nope: {}`, `profiles.a.nope: there is no provider "nope"`},
+		{"profile conflict", minimal + second + `profiles: a: {p: {}, q: {}}`, "profiles.a: providers \"p\" and \"q\" share a placeholder"},
+		{"unknown grant key", minimal + `profiles: a: p: methods: ["GET"]`, "profiles.a.p.methods: field not allowed"},
+		{"unknown method", minimal + `profiles: a: p: only: [{methods: ["PSOT"]}]`, `profiles.a.p.only[0]: unknown method "PSOT": use GET, HEAD`},
+		{"bad grant path", minimal + `profiles: a: p: only: [{paths: ["repos"]}]`, "must start with /"},
+		{"empty only", minimal + `profiles: a: p: only: []`, "only is empty"},
+		{"limit without limits", minimal + `profiles: a: p: only: [{}]`, "set methods or paths"},
+		{"no methods", minimal + `profiles: a: p: only: [{methods: []}]`, "methods must not be empty"},
+		{"loosening an inherited limit", minimal + "let a = {p: only: [{methods: [\"GET\"]}]}\nprofiles: b: a & {p: only: [{methods: [\"POST\"]}]}", "conflicting values"},
+		{"caller with an unknown profile", minimal + "profiles: a: p: {}\ncallers: c: {addresses: [\"10.0.0.1\"], profile: \"b\"}", `callers.c: there is no profile "b"`},
+		{"caller without addresses", minimal + "profiles: a: p: {}\ncallers: c: {addresses: [], profile: \"a\"}", "addresses must not be empty"},
+		{"bad address", minimal + "profiles: a: p: {}\ncallers: c: {addresses: [\"vm.local\"], profile: \"a\"}", "is not an IP address"},
+		{"address in two callers", minimal + "profiles: a: p: {}\ncallers: {c: {addresses: [\"10.0.0.0/8\"], profile: \"a\"}, d: {addresses: [\"10.0.0.1\"], profile: \"a\"}}", `also covered by caller "c" (10.0.0.0/8)`},
+		{"unknown default profile", minimal + "profiles: a: p: {}\ndefault_profile: \"b\"", `default_profile: there is no profile "b"`},
+		{"callers without profiles", minimal + `callers: c: {addresses: ["10.0.0.1"], profile: "a"}`, "need profiles to refer to"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Parse([]byte(tt.doc), "/cfg/config.toml")
+			_, err := Parse([]byte(tt.doc), "/cfg/config.cue")
 			if err == nil {
 				t.Fatalf("expected an error containing %q", tt.want)
 			}
 			if !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("error = %v\nwant it to contain %q", err, tt.want)
 			}
+			if n := strings.Count(err.Error(), "\n"); n > 4 {
+				t.Errorf("the error is %d lines long:\n%v", n, err)
+			}
 		})
 	}
 }
 
+func TestSharedPlaceholderIsFineApart(t *testing.T) {
+	second := strings.Replace(minimal, "providers: p:", "providers: q:", 1)
+	parse(t, minimal+second+"profiles: {a: p: {}, b: q: {}}")
+	parse(t, minimal+strings.Replace(second, "example.com", "example.org", 1))
+	// Two providers on one host are told apart by their placeholders.
+	parse(t, minimal+strings.Replace(second, `"ph"`, `"ph2"`, 1))
+}
+
 func TestParseReportsEveryError(t *testing.T) {
 	_, err := Parse([]byte(`
-log_level = "loud"
-[[provider]]
-name = "a"
-command = ["x"]
-placeholder = "a:b"
-hosts = ["*"]
-schemes = ["digest"]
-`), "/cfg/config.toml")
+log_level: "loud"
+providers: a: {
+	placeholder: "a:b"
+	hosts: ["*"]
+	schemes: ["digest"]
+	source: command: ["x"]
+}
+`), "/cfg/config.cue")
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -248,16 +298,29 @@ schemes = ["digest"]
 	}
 }
 
+func TestTOMLIsPointedAtTheUpgrade(t *testing.T) {
+	if _, err := Parse(nil, "/cfg/old.toml"); err == nil || !strings.Contains(err.Error(), "#upgrading-from-toml") {
+		t.Errorf("a .toml path: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(filepath.Join(dir, "config.cue")); err == nil || !strings.Contains(err.Error(), "config.toml is no longer read") {
+		t.Errorf("config.toml next to a missing config.cue: %v", err)
+	}
+}
+
 func TestDefaultPath(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "/xdg")
-	if p, err := DefaultPath(); err != nil || p != "/xdg/ets-iron/config.toml" {
+	if p, err := DefaultPath(); err != nil || p != "/xdg/ets-iron/config.cue" {
 		t.Errorf("with XDG_CONFIG_HOME: %q, %v", p, err)
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	for _, xdg := range []string{"", "relative/dir"} {
 		t.Setenv("XDG_CONFIG_HOME", xdg)
-		if p, err := DefaultPath(); err != nil || p != filepath.Join(home, ".config", "ets-iron", "config.toml") {
+		if p, err := DefaultPath(); err != nil || p != filepath.Join(home, ".config", "ets-iron", "config.cue") {
 			t.Errorf("XDG_CONFIG_HOME=%q: %q, %v", xdg, p, err)
 		}
 	}
@@ -268,16 +331,16 @@ func TestLoad(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", dir)
 
 	_, err := Load("")
-	if err == nil || !strings.Contains(err.Error(), "no config file at "+filepath.Join(dir, "ets-iron", "config.toml")) {
+	if err == nil || !strings.Contains(err.Error(), "no config file at "+filepath.Join(dir, "ets-iron", "config.cue")) {
 		t.Fatalf("missing default config: %v", err)
 	}
 
-	path := filepath.Join(dir, "custom.toml")
-	if err := os.WriteFile(path, []byte(contractExample), 0o600); err != nil {
+	path := filepath.Join(dir, "custom.cue")
+	if err := os.WriteFile(path, []byte(example), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	cfg, err := Load("custom.toml")
+	cfg, err := Load("custom.cue")
 	if err != nil {
 		t.Fatal(err)
 	}

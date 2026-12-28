@@ -35,11 +35,12 @@ USAGE
 COMMANDS
   serve      Run the transform service in the foreground
   status     Check that a running service swaps each provider's placeholder
+  config     Check the config file and show what each caller can use (check)
   service    Manage the launchd agent / systemd user unit (install, uninstall, print)
   version    Print the version
 
-Providers are declared in a TOML config file, by default
-$XDG_CONFIG_HOME/` + app.Name + `/config.toml (~/.config/` + app.Name + `/config.toml).
+Providers are declared in a CUE config file, by default
+$XDG_CONFIG_HOME/` + app.Name + `/config.cue (~/.config/` + app.Name + `/config.cue).
 See ` + app.URL + `#configuration.
 
 Run '` + app.Name + ` <command> --help' for the flags of a command.
@@ -65,6 +66,8 @@ func run(ctx context.Context, args []string) error {
 		return runServe(ctx, args[1:])
 	case "status":
 		return runStatus(ctx, args[1:])
+	case "config":
+		return runConfig(args[1:], os.Stdout)
 	case "service":
 		return runService(args[1:])
 	case "version", "--version":

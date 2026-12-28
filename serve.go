@@ -15,7 +15,7 @@ import (
 
 func runServe(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet(app.Name+" serve", flag.ContinueOnError)
-	configPath := fs.String("config", "", "config file (default $XDG_CONFIG_HOME/"+app.Name+"/config.toml)")
+	configPath := fs.String("config", "", "config file (default $XDG_CONFIG_HOME/"+app.Name+"/config.cue)")
 	logLevel := fs.String("log-level", "", "override the config's log_level: debug, info, warn or error")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -50,6 +50,14 @@ func runServe(ctx context.Context, args []string) error {
 		"version", version,
 		"listen", lis.Addr().Network()+"://"+lis.Addr().String(),
 		"config", cfg.File)
+	logConfig(log, cfg)
+	err = d.Serve(ctx, lis, opts...)
+	log.Info("stopped")
+	return err
+}
+
+// logConfig says what the config declares.
+func logConfig(log *slog.Logger, cfg *config.Config) {
 	for _, p := range cfg.Providers {
 		hosts := make([]string, len(p.Hosts))
 		for i, h := range p.Hosts {
@@ -57,7 +65,7 @@ func runServe(ctx context.Context, args []string) error {
 		}
 		attrs := []any{
 			"provider", p.Name,
-			"command", daemon.Command(cfg, p).Display(),
+			"source", daemon.DescribeSource(cfg, p),
 			"hosts", strings.Join(hosts, ","),
 			"refresh_interval", p.RefreshInterval.String(),
 		}
@@ -70,7 +78,18 @@ func runServe(ctx context.Context, args []string) error {
 		}
 		log.Info("provider", attrs...)
 	}
-	err = d.Serve(ctx, lis, opts...)
-	log.Info("stopped")
-	return err
+	if cfg.Access.Open() {
+		log.Info("no profiles: every caller can use every provider")
+		return
+	}
+	for _, p := range cfg.Access.Profiles {
+		names := make([]string, len(p.Grants))
+		for i, g := range p.Grants {
+			names[i] = g.Provider
+		}
+		log.Info("profile", "profile", p.Name, "providers", strings.Join(names, ","))
+	}
+	for _, c := range cfg.Access.Callers {
+		log.Info("caller", "caller", c.Name, "addresses", c.AddressList(), "profile", c.Profile)
+	}
 }

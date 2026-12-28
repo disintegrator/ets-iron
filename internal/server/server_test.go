@@ -8,15 +8,18 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 
 	transformv1 "github.com/disintegrator/ets-iron/gen/transform/v1"
+	"github.com/disintegrator/ets-iron/internal/access"
 	"github.com/disintegrator/ets-iron/internal/hostmatch"
 	"github.com/disintegrator/ets-iron/internal/rewrite"
 )
@@ -82,7 +85,7 @@ func patterns(t *testing.T, hosts ...string) []hostmatch.Pattern {
 
 func rewriter(t *testing.T, placeholder string, schemes ...rewrite.Scheme) *rewrite.Rewriter {
 	t.Helper()
-	rw, err := rewrite.New(placeholder, schemes, false)
+	rw, err := rewrite.New(placeholder, []string{rewrite.Authorization}, schemes, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,9 +114,14 @@ func start(t *testing.T, gh, gc TokenSource) transformv1.TransformServiceClient 
 			FixHint:  "Run `gcloud auth login`.",
 		},
 	}
+	return serve(t, &Policy{Providers: providers, Access: &access.Policy{}})
+}
+
+func serve(t *testing.T, policy *Policy) transformv1.TransformServiceClient {
+	t.Helper()
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
-	transformv1.RegisterTransformServiceServer(srv, New(providers, 3600, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	transformv1.RegisterTransformServiceServer(srv, New(policy, 3600, slog.New(slog.NewTextHandler(io.Discard, nil))))
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 
@@ -405,7 +413,7 @@ func TestTransformRequestRefusesPlaintext(t *testing.T) {
 		auth, outcome string
 	}{
 		"no credential":      {"", OutcomePassthrough},
-		"foreign credential": {"token ghp_smuggled", OutcomeRejected + rewrite.ReasonForeignCredential},
+		"foreign credential": {"token ghp_smuggled", OutcomeRejected + ReasonForeignCredential},
 	} {
 		r := plain("")
 		r.Request.Headers = nil
@@ -563,5 +571,131 @@ func TestTransformResponse(t *testing.T) {
 				t.Errorf("gcloud reported = %v, want %v", gc.reported(), tt.wantGCld)
 			}
 		})
+	}
+}
+
+// profiles serves two GitHub accounts behind one placeholder, gcloud, and an
+// API whose key goes in x-api-key.
+func profiles(t *testing.T) transformv1.TransformServiceClient {
+	t.Helper()
+	key, err := rewrite.New("__secret_key", []string{"x-api-key"}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := func(name, token string) *Provider {
+		return &Provider{Name: name, Hosts: patterns(t, "api.github.com"), Rewriter: rewriter(t, ghPlaceholder, rewrite.Token), Tokens: &fakeTokens{token: token}}
+	}
+	return serve(t, &Policy{
+		Providers: []*Provider{
+			gh("work", "T-work"), gh("personal", "T-personal"),
+			{
+				Name: "gcloud", Hosts: patterns(t, "*.googleapis.com"), Rewriter: rewriter(t, gcPlaceholder, rewrite.Bearer), Tokens: &fakeTokens{token: gcToken},
+				Stubs: []Stub{{Host: patterns(t, "oauth2.googleapis.com")[0], Path: "/token"}},
+			},
+			{Name: "key", Hosts: patterns(t, "maps.googleapis.com"), Rewriter: key, Tokens: &fakeTokens{token: "T-key"}},
+		},
+		Access: &access.Policy{
+			Profiles: []access.Profile{
+				{Name: "work", Grants: []access.Grant{
+					{Provider: "work", Only: []access.Limit{{Methods: []string{"GET"}, Paths: []string{"/repos/acme/*"}}}},
+					{Provider: "gcloud"}, {Provider: "key"},
+				}},
+				{Name: "personal", Grants: []access.Grant{{Provider: "personal"}}},
+			},
+			Callers: []access.Caller{
+				{Name: "vm1", Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")}, Profile: "work"},
+				{Name: "vm2", Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")}, Profile: "personal"},
+			},
+		},
+	})
+}
+
+func TestProfiles(t *testing.T) {
+	client := profiles(t)
+	const vm1, vm2, stranger = "100.64.0.1:1", "100.64.0.2:1", "100.64.0.3:1"
+	gh := headers("Authorization", "token "+ghPlaceholder)
+	gc := headers("Authorization", "Bearer "+gcPlaceholder)
+	override := headers("Authorization", "token "+ghPlaceholder, "X-Http-Method-Override", "DELETE")
+	both := headers("Authorization", "Bearer "+gcPlaceholder, "X-Api-Key", "__secret_key")
+	const notGranted = OutcomeRejected + ReasonNotGranted
+
+	for _, tt := range []struct {
+		name, remote, method, url string
+		headers                   map[string]*transformv1.HeaderValues
+		outcome, provider, auth   string
+	}{
+		{"one placeholder, the work account", vm1, "GET", "https://api.github.com/repos/acme/x", gh, OutcomeInjected, "work", "token T-work"},
+		{"one placeholder, the personal account", vm2, "GET", "https://api.github.com/repos/acme/x", gh, OutcomeInjected, "personal", "token T-personal"},
+		{"no limits", vm2, "DELETE", "https://api.github.com/repos/me/x", gh, OutcomeInjected, "personal", "token T-personal"},
+		{"path outside the grant", vm1, "GET", "https://api.github.com/repos/other/x", gh, notGranted, "work", ""},
+		{"method outside the grant", vm1, "DELETE", "https://api.github.com/repos/acme/x", gh, notGranted, "work", ""},
+		{"method override", vm1, "GET", "https://api.github.com/repos/acme/x", override, notGranted, "work", ""},
+		{"unlisted caller", stranger, "GET", "https://api.github.com/repos/acme/x", gh, notGranted, "work", ""},
+		{"no address", "", "GET", "https://api.github.com/repos/acme/x", gh, notGranted, "work", ""},
+		{"provider outside the profile", vm2, "GET", "https://storage.googleapis.com/b", gc, notGranted, "gcloud", ""},
+		{"limits are about the token only", vm1, "DELETE", "https://api.github.com/repos/other/x", nil, OutcomePassthrough, "work", ""},
+		{"unlisted caller without a credential", stranger, "GET", "https://api.github.com/x", nil, OutcomePassthrough, "work", ""},
+		{"a real credential from an unlisted caller", stranger, "GET", "https://api.github.com/x", headers("Authorization", "token ghp_real"), "rejected:foreign-credential", "work", ""},
+		{"opening a tunnel", vm1, "CONNECT", "//api.github.com:443", nil, OutcomePassthrough, "", ""},
+		{"stub", vm1, "POST", "https://oauth2.googleapis.com/token", nil, OutcomeStubbed, "gcloud", ""},
+		{"stub outside the profile", vm2, "POST", "https://oauth2.googleapis.com/token", nil, notGranted, "gcloud", ""},
+		{"two providers in one request", vm1, "GET", "https://maps.googleapis.com/x", both, OutcomeInjected, "", "Bearer " + gcToken},
+		{"a real key beside a placeholder", vm1, "GET", "https://maps.googleapis.com/x", headers("Authorization", "Bearer "+gcPlaceholder, "X-Api-Key", "real"), "rejected:foreign-credential", "key", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			host := strings.Split(strings.TrimPrefix(strings.TrimPrefix(tt.url, "https:"), "//"), "/")[0]
+			req := request(tt.method, tt.url, host, tt.headers)
+			req.Request.RemoteAddr = tt.remote
+			resp := call(t, client, req)
+			a := resp.GetAnnotations()
+			if a[AnnotationOutcome] != tt.outcome || (tt.provider != "" && a[AnnotationProvider] != tt.provider) {
+				t.Fatalf("annotations = %v", a)
+			}
+			if got := strings.Join(authOf(resp, "Authorization"), ","); got != tt.auth {
+				t.Errorf("Authorization = %q, want %q", got, tt.auth)
+			}
+			if tt.outcome == notGranted && resp.GetResponse().GetStatusCode() != 403 {
+				t.Errorf("status = %d", resp.GetResponse().GetStatusCode())
+			}
+			if tt.remote == vm1 && (a[AnnotationCaller] != "vm1" || a[AnnotationProfile] != "work") {
+				t.Errorf("annotations = %v, want the caller and profile", a)
+			}
+			if tt.name == "two providers in one request" && strings.Join(authOf(resp, "X-Api-Key"), ",") != "T-key" {
+				t.Errorf("X-Api-Key = %v", authOf(resp, "X-Api-Key"))
+			}
+		})
+	}
+}
+
+func TestProfileMetadata(t *testing.T) {
+	client := profiles(t)
+	for profile, want := range map[string]string{"personal": OutcomeInjected, "nope": OutcomeRejected + ReasonNotGranted} {
+		ctx := metadata.AppendToOutgoingContext(context.Background(), ProfileMetadata, profile)
+		resp, err := client.TransformRequest(ctx, get("api.github.com", headers("Authorization", "token "+ghPlaceholder)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.GetAnnotations()[AnnotationOutcome]; got != want {
+			t.Errorf("%s: %s, want %s", profile, got, want)
+		}
+	}
+}
+
+// With several providers on a host, a 401 refreshes the one whose token the
+// request carried.
+func TestTransformResponseSeveralProviders(t *testing.T) {
+	work, personal := &fakeTokens{token: "T-work"}, &fakeTokens{token: "T-personal"}
+	client := serve(t, &Policy{Access: &access.Policy{}, Providers: []*Provider{
+		{Name: "work", Hosts: patterns(t, "api.github.com"), Rewriter: rewriter(t, "a", rewrite.Token), Tokens: work},
+		{Name: "personal", Hosts: patterns(t, "api.github.com"), Rewriter: rewriter(t, "b", rewrite.Token), Tokens: personal},
+	}})
+	if _, err := client.TransformResponse(context.Background(), &transformv1.TransformResponseRequest{
+		Request:  get("api.github.com", headers("Authorization", "token T-personal")).GetRequest(),
+		Response: &transformv1.HttpResponse{StatusCode: 401},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(work.reported()) != 0 || len(personal.reported()) != 1 {
+		t.Errorf("reported: work %v, personal %v", work.reported(), personal.reported())
 	}
 }

@@ -36,7 +36,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	d := &Daemon{cfg: cfg, log: log}
 	var providers []*server.Provider
 	for _, p := range cfg.Providers {
-		rw, err := rewrite.New(p.Placeholder, p.Schemes, p.AllowForeignCredentials)
+		rw, err := rewrite.New(p.Placeholder, p.Headers, p.Schemes, p.AllowForeignCredentials)
 		if err != nil {
 			return nil, fmt.Errorf("provider %q: %w", p.Name, err)
 		}
@@ -59,21 +59,26 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 				"requests work again within seconds of that, without restarting anything.",
 		})
 	}
-	d.server = server.New(providers, config.StubExpiresIn, log)
+	d.server = server.New(&server.Policy{Providers: providers, Access: &cfg.Access}, config.StubExpiresIn, log)
 	return d, nil
 }
 
 // Command is the token command of provider p.
 func Command(cfg *config.Config, p config.Provider) token.Command {
 	return token.Command{
-		Argv:     p.Command,
-		UnsetEnv: p.UnsetEnv,
-		Env:      p.Env,
+		Argv:     p.Source.Command,
+		UnsetEnv: p.Source.UnsetEnv,
+		Env:      p.Source.SetEnv,
 		Path:     cfg.Path,
-		Timeout:  p.CommandTimeout,
-		NotFoundHint: "install it, give its absolute path as command[0], or add its directory to the top-level path setting in " +
+		Timeout:  p.Source.Timeout,
+		NotFoundHint: "install it, give its absolute path as the first element of command, or add its directory to the top-level path setting in " +
 			cfg.File + " (a service gets the PATH recorded by `" + app.Name + " service install`)",
 	}
+}
+
+// DescribeSource says where provider p's token comes from.
+func DescribeSource(cfg *config.Config, p config.Provider) string {
+	return "command: " + Command(cfg, p).Display()
 }
 
 // placeholderGuard refuses a "token" that is the placeholder itself, which is
